@@ -1,0 +1,16 @@
+# Python / venv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime logs, tokens & user state (keep offline OCR models!)
+app/runs/*
+!app/runs/models/
+!app/runs/models/rapidocr/
+!app/runs/models/rapidocr/*.onnx
+
+# Archives & OS clutter
+*.zip
+.DS_Store
+Thumbs.db

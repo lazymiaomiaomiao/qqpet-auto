@@ -1,0 +1,2167 @@
+/* ==========================================================================
+   QQ 宠物托管 · 仪表盘样式（重写版）
+   --------------------------------------------------------------------------
+   设计依据：qqpet_assets/web/UI_TREE_OFFICIAL.md
+     · 官方运行时 uiautomator dump（Kuikly 暴露的 content-desc + bounds）
+     · 官方规格**全部是 dp**：边距 20dp、圆钮 42dp、胶囊高 28dp、圆钮步进 60dp
+       （dump 那台设备是 1080×1920 / density 360 → 逻辑画布 480×853 dp）
+     · 配色取自 Kuikly 反编译代码里的 ARGB 常量（非目测）
+
+   ⚠️ **本项目 1u = 1dp** —— dump 里的官方数值可以直接当 u 用，不做折算。
+     手机浏览器上「视口宽(CSS px)」≈「设备逻辑宽(dp)」，所以 `--u` 取 1px；
+     平板/桌面按限定的逻辑宽缩放。推导见 web/src/lib/stage.ts 的文件头。
+     （历史坑：曾把分母写死成 360 —— 那只是开发那台真机的逻辑宽，
+       换设备就偏；别改回去。）
+
+  组织原则：token 只定义一次；结构分层（token → 基础 → 骨架 → 总览 → 卡片
+             → 表单 → 响应式 → 深色），避免历史版本的选择器重复覆盖。
+   ========================================================================== */
+
+/* ---------- 1. 设计 token（唯一数据源） ---------- */
+:root{
+  /* 画布与间距（官方 dp） */
+  --side:20px;          /* 左右边距（官方 x=20dp） */
+  --rbtn:42px;          /* 圆钮尺寸（官方 42×42dp） */
+  --cap-h:28px;         /* 胶囊高（官方 28dp） */
+  --cap-r:14px;         /* 胶囊圆角 = 高/2（全圆角） */
+  --step-btn:60px;      /* 左列圆钮步进（官方 y 28→86→146→206） */
+  --step-cap:40px;      /* 胶囊两行步进（官方 y 86→126） */
+  --gap-card:10px;      /* 卡片间距 */
+
+  /* 顶部三块（资料卡 / 胶囊两行 / 任务面板）的纵坐标与**统一间距**。
+     改 --gap-top 一个值，三处间隙同步变化，不会各改各的又跑偏。
+     历史值：资料卡→胶囊 12.2 / 胶囊两行 17 / 胶囊→面板 6.5（三个不等，
+     视觉上疏密不一：面板被胶囊贴住，两行胶囊又散开）。 */
+  --top-card:34.3;      /* 资料卡顶 y（官方 y=26.2，本机下移让开顶部安全区） */
+  --h-card:46;          /* 资料卡高（官方 46.2） */
+  --h-cap:23;           /* 胶囊行高：图标 23dp 外凸于 20dp 胶囊体（官方图标 22.3） */
+  --gap-top:12;         /* 顶部区块统一间距（TDesign 间距阶梯 12；官方资料卡→胶囊实测 13.8） */
+  /* 冒险/职业页明细行的日期列宽（窄屏由 @media(max-width:360px) 覆写）。
+     见 .advlist .ai 处的说明 —— 这里是与断点共享的**唯一**定义点。 */
+  --adv-date-w:126px;
+  /* 版心宽度（唯一真源）：总览 V2 与**所有内页**共用。
+     宽屏（平板/桌面）不放大控件（--u 恒 1px），只把内容收进这条版心居中 ——
+     否则 1440 宽下设置页的表单行会拉到 1416px、标签与控件相隔 1400px。
+     总览 V2 原来自己写死 430，现在改读这个变量。 */
+  --page-max:430px;
+  /* Desktop web view content width. The phone layout keeps its original
+     360px stage; medium windows use the extra room so the task card is not a
+     wide glass shell around a narrow 207px column. */
+  --desktop-page-max:720px;
+  /* 由上面几个值推出后续纵坐标（不要再手写数字，否则改了间距就对不上）：
+     胶囊区顶 = 资料卡顶 + 资料卡高 + 间距
+     任务面板顶 = 胶囊区顶 + 胶囊行高 + 间距 + 胶囊行高 + 间距 */
+  --top-caps:calc(var(--top-card) + var(--h-card) + var(--gap-top));
+  --top-scene:calc(var(--top-caps) + var(--h-cap) + var(--gap-top) + var(--h-cap) + var(--gap-top));
+
+  /* 暖色拟物底（官方房间背景的同色系） */
+  --bg:#FCF7ED;
+  /* 状态栏带采样色：iOS 独立 Web App（添加到主屏）的状态栏那条带由**系统**绘制，
+     DOM 够不到（WebKit bug 301994：内容不能画到状态栏下方）。它的颜色取
+     "页面背景色" —— iOS 18 及更早读 <meta name="theme-color">，iOS 26 起
+     theme-color 支持被移除、改为直接采样 html/body 的 background-color
+     （WebKit bug 309956 / 317153）。两条路都要对齐，否则顶部就是一条
+     与页面割裂的白带。取值 = 各房间背景图最顶部实测色。
+     按场景拆成独立 token（--qp-sb-*）而不是直接写 --qp-statusbar：
+     深色模式的覆盖写在 :root 里，而 html[data-scene] 特异性更高会把它压掉，
+     拆开后深色只需覆盖 --qp-sb-*，由 data-scene 那条统一取值。 */
+  --qp-sb-main:#D5A758;
+  --qp-sb-feed:#CA9F5B;
+  --qp-sb-shower:#E7BC6C;
+  --qp-sb-record:#CAA05C;
+  --qp-sb-store:#BAD2FE;
+  --qp-statusbar:var(--qp-sb-main);
+  --qp-bg2:#EDD18F;
+  --card:#F9EFDE;       /* 卡片/资料卡底（官方 #F9EFDE） */
+  --line:#EFE3CF;
+  --text:#723900;       /* 主文字：深棕（官方 #FF723900，出现 11 次） */
+  /* 次级文字。原值 #9A7A4A 在 --card 底上对比度只有 3.51:1（低于 WCAG AA 4.5:1）；
+     调到 #7A5A28 后为 5.55:1（在纯白底上 6.32:1）。
+     复算脚本见 docs/review/02-p0-触摸与可读性.md 附录。 */
+  --sub:#7A5A28;
+  --strong:#521C00;     /* 强调文字（官方暖色池最深的 #FF521C00） */
+  --accent:#FF990F;     /* 主强调橙（官方 #FF990F） */
+  --ok:#64C900;         /* 清洁绿（官方 #FF64C900） */
+  --warn:#FF8000;       /* 心情橙（官方 #FFFF8000） */
+  --gold:#CA810D;       /* 金币（官方 #FFCA810D） */
+
+  /* 圆钮（左=功能入口 / 右=装饰入口，官方是两套） */
+  --btn-l-bg:#F9F1E2;   /* 左圆钮底（官方 #F9F1E2）：**已不用**，左四钮现走 --panel-bg，
+                           留着是记官方原色，想还原成官方样只要把 .rbtn 的 background 换回它 */
+  --btn-l-fg:#BE6321;   /* 左圆钮图标棕（官方 #FFBE6321） */
+  /* 纯黑半透明蒙版（只压暗、不改色相）——**右圆钮与胶囊共用同一份材质**，
+     见 .col-r .rbtn / .cap::before。改一处两边同步，不会各调各的又跑偏。 */
+  --mask-black:rgba(0,0,0,.28);
+  --btn-r-bg:var(--mask-black);     /* 右圆钮底 */
+  --btn-r-fg:#FFEA70;   /* 右圆钮图标亮黄 */
+
+  /* 胶囊（用户要求改为**与右圆钮同材质**的黑色半透明蒙版；
+     官方原色 #99E1B053（本色 #E1B053、压在暖黄背景上合成 #B69251）已弃用。
+     明暗模式**必须完全一致**：深色模式的 media query 里不覆盖这个 token
+     （15. 深色模式一节只换房间背景图）——所以白天黑夜都是同一层黑色蒙版。 */
+  --cap-bg:var(--mask-black);
+  --cap-fg:#FFFFFF;
+
+  /* 进度条 */
+  --track:rgba(222,184,110,.55);
+  --energy:#0099FF;     /* 体力（官方 #FF0099FF） */
+  --clean:#64C900;      /* 清洁 */
+  --mood:#FF8000;       /* 心情 */
+
+  /* 圆角阶梯（TDesign token，官方设计体系） */
+  --r-sm:6px; --r-md:10px; --r-lg:14px; --r-xl:18px;
+
+  /* 阴影（TDesign shadow-1，最轻一档 */
+  --sh-1:0 1px 10px rgba(120,85,30,.06),0 4px 5px rgba(120,85,30,.06);
+  --sh-2:0 2px 12px rgba(120,85,30,.12);
+
+  /* 玻璃面板材质：任务卡 .qpanel 与底部弧形栏 .deck **共用同一份**
+     （用户要求"底部那条栏的材质跟任务列表一样"）。以后调材质只改这里。
+     深色模式不覆盖这两项 —— 与 .qpanel 现状一致（深色下两边一起保持同一观感）。 */
+  --panel-bg:rgba(255,255,255,.62);
+  --panel-blur:blur(6px);
+  /* 「更白一档」的白玻璃：**资料卡 + 左侧 4 个功能圆钮共用这一份**（用户要求
+     "把 QQ宠物托管这个胶囊的背景透明度调低一点，更白一点"、"左边的 4 个按钮的背景
+     跟它一样"）。比 --panel-bg(.62) 更实：实测底色 (249,241,224) → (252,248,239)。
+     任务卡 .qpanel / 底栏 .deck 仍走 --panel-bg，右侧圆钮仍是 --btn-r-bg 黑蒙版。 */
+  --panel-bg-strong:rgba(255,255,255,.80);
+
+  /* 房间背景（由 JS 按 html[data-scene] 内联切换；这里只是首帧兜底，见下方注释） */
+  --qp-room-main:url('/qp-icons/bg/room-main.jpg?v=5');
+  --qp-room-feed:url('/qp-icons/bg/room-feed.jpg?v=5');
+  --qp-room-shower:url('/qp-icons/bg/room-shower.jpg?v=5');
+  --qp-room-record:url('/qp-icons/bg/room-record.jpg?v=5');
+  --qp-room-store:url('/qp-icons/bg/room-store.jpg?v=5');
+  --qp-room:var(--qp-room-main);
+  /* 控件保持 1dp = 1 CSS px；宽屏由版心限宽适配，不放大控件。 */
+  --u:var(--vu, 1px);
+}
+
+/* ---------- 2. 基础 ---------- */
+*{box-sizing:border-box}
+html{
+  margin:0;padding:0;height:100%;min-height:100%;
+  /* 用状态栏采样色而不是 --bg（米白）：总览页这张背景图是 cover + center top，
+     必然盖满视口，所以这个底色在页面上**看不见**，只被系统拿去画状态栏那条带；
+     而 iOS 26+ 采样它、iOS 18- 读 theme-color meta，两边取值保持一致。
+     内页另有 html[data-page]:not([data-page="main"]){background-color:#fff} 覆盖。 */
+  background-color:var(--qp-statusbar);
+  background-image:var(--qp-room);
+  background-position:center top;background-size:cover;
+  background-repeat:no-repeat;background-attachment:fixed;
+  scrollbar-width:thin;scrollbar-color:#cfd3db transparent;
+  /* ---------- 滚动架构：html 只当画布，不滚动；真正滚的是 body ----------
+     （用户要求"把 PWA 上下滑的弹性回弹删了"）
+     为什么必须让**文档层不可滚**：iOS 独立 Web App 里，只要根滚动器还有可滚内容，
+     整页就会橡皮筋回弹，而 `overscroll-behavior` **管不到 iOS 的根滚动器**
+     （WebKit 把该属性映射到 UIScrollView 的 elasticity，根滚动器是特例）。
+     把 html 锁成 overflow:hidden，文档层就没有可滚内容，整页回弹直接失去来源。
+     下面 body 才是滚动容器，并显式 overscroll-behavior:none。
+     另：`contain` 只挡"链式传递"，**回弹照旧**，所以这里必须写 none。 */
+  overflow:hidden;
+  overscroll-behavior:none;
+}
+/* ---------- 动态背景的视频层（「花田诗意」） ----------
+   由 JS（scene.ts 的 syncSceneVideo）在 body 下插/删一个 <video>，只在当前背景带
+   视频时存在。要点：
+
+   - `position:fixed;inset:0` + **负 z-index**：压在 html 背景图**之上**、所有正文之下。
+     负 z-index 的元素必须有自己的层叠上下文，否则会跑到 html 背景后面（那就白做了）；
+     这里 body 的 `background:transparent` 保证它透出来。
+     为什么不能用 `z-index:0`：`.app > main` 里的 `.page-slot` 是 z-index:2/1，
+     视频只要进了正文层叠上下文就会盖住按钮 —— 实测过（点不到任何东西）。
+     `isolation:isolate` 给 body 建层：负 z-index 视频被锁在 body 层内，
+     不会穿透到 html 背景之下。
+   - `object-fit:cover` + `object-position:center top`：与静态图的 `background-size:cover`
+     /`background-position:center top` **必须完全一致**，否则两者切换时画面会跳。
+   - 视频只有 508×1368，静态图 1008×2161：**两者构图必须一致**（静态图就是从同一个视频
+     的第 1 帧裁出来放大的），否则首帧跳变一眼可见。
+   - 内页（`html[data-page]:not([data-page="main"])`）把背景图关成白底，视频也要藏起来。 */
+body{isolation:isolate}
+body > .qp-room-video{
+  position:fixed;inset:0;z-index:-1;
+  width:100%;height:100%;
+  object-fit:cover;object-position:center top;
+  pointer-events:none;
+  /* 视频解码出首帧之前是黑的 —— 用静态图的顶部色垫一层，避免加载期闪黑 */
+  background:transparent;
+}
+html[data-page]:not([data-page="main"]) body > .qp-room-video{display:none}
+@media(prefers-reduced-motion:reduce){
+  body > .qp-room-video{display:none}   /* JS 侧也不再创建，这里是双保险 */
+}
+body{
+  margin:0;padding:0;background:transparent;
+  /* 顶部安全区：避免内容被状态栏/灵动岛遮挡（PWA 全屏时必需）。
+     只加上边距 —— 底部不加，否则会露白条（实测踩坑）。 */
+  padding-top:env(safe-area-inset-top, 0px);
+  color:var(--text);
+  font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",Roboto,sans-serif;
+  -webkit-text-size-adjust:100%;
+  /* 唯一的滚动容器（原因见 html 处注释）：
+     - height:100% = 一屏（`*{box-sizing:border-box}` 已生效，padding-top 吃在里面，
+       所以内容区正好是"可视高 - 安全区"，与 .home 的 100dvh - 安全区 对齐，不会多出一条）
+     - -webkit-overflow-scrolling:touch 保留 iOS 的惯性滚动（只去掉边缘回弹，不去惯性）
+     - overscroll-behavior:none：WebKit 映射到 ScrollElasticityNone → 内层也不回弹
+     别改成 position:fixed 方案：那会让 body 成为固定后代的包含块，影响面更大。 */
+  height:100%;
+  overflow-y:auto;overflow-x:hidden;
+  -webkit-overflow-scrolling:touch;
+  overscroll-behavior:none;
+}
+::-webkit-scrollbar{width:7px;height:7px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:#cfd3db;border-radius:4px}
+::-webkit-scrollbar-thumb:hover{background:#b4bac6}
+::-webkit-scrollbar-corner{background:transparent}
+.hide{display:none!important}
+
+/* ============================================================
+   S0 · 舞台高度锁（唯一真源 · 改动前先读 docs/review/04-布局系统与高度链.md）
+   ------------------------------------------------------------
+   契约：从 html 到 section[data-page] 的每一层必须"高度已确定"。
+   .home / 内页容器里全是 position:absolute 的浮动层，撑不开父级；
+   min-height:100% 依赖父级有确定高度。断任意一层 → 整页塌成只剩背景。
+
+   历史：这个错犯过 3 次，断点分别在 .app、main、.page-slot。
+
+   规则：
+     ① 链条上的层用 `height:100%` 或 `position:absolute;inset:0`；
+     ② **inset 那一层（.page-slot）绝不能改成 position:relative** ——
+        它会退化成"由内容撑高"，而内容全是绝对定位 → 高度塌成 0；
+     ③ 新增任何 wrapper 必须自带 height:100% 或 display:contents；
+     ④ main 上不要加 overflow（会二阶裁切，且让 slot 的滚动高度算不对）。
+
+   自动校验：`./tools/layout-check.sh`（断言 P1/P2/P3）——改骨架后必跑。
+   ============================================================ */
+#root{display:contents}                 /* 布局上消失：.app 直接成为 body 的布局子元素
+                                           （原因见下方 .app 段的历史注释） */
+.app,
+.app > main{height:100%}
+.app > main{position:relative;overflow:visible}   /* 转场动画的定位上下文 */
+main .page-slot{
+  position:absolute;inset:0;            /* ← inset 锁高度，禁用 relative 替代 */
+  overflow-y:auto;overflow-x:hidden;
+  overscroll-behavior:none;will-change:transform;
+  /* 转场位移基准：**手机 = 整屏滑，宽屏 = 一格版心宽**（见上面转场那段的说明）。
+     这里刻意用 `100vw` 而不是 `100%`：slot 是 `inset:0`，两者数值相同，
+     但 `--slide-w` 会被 keyframes 里的子元素继承，`vw` 不会因元素宽度变化而漂。
+     min() 取小者 —— 手机上 vw ≈ 版心，行为与原来的 100% 一致。 */
+  --slide-w:min(100vw,calc(var(--page-max) * 1.1));
+}
+main section[data-page]{min-height:100%}  /* .home 与内页共用（内页另有背景色覆盖） */
+
+/* ---------- 3. 骨架：dp 舞台 ---------- */
+/* 单位系统：**1u = 1dp**。
+   官方规格全是 dp（见 qqpet_assets/web/UI_TREE_OFFICIAL.md：圆钮 42dp、
+   胶囊高 28dp、圆钮步进 60dp），所以 dump 里的数值**可以直接当 u 用**，
+   不需要任何折算。
+   在 Android 手机浏览器里，「视口宽(CSS px)」≈「设备逻辑宽(dp)」
+   （因为 devicePixelRatio = density/160，两者相消），所以手机上的
+   `--u` 就取 1px —— 推导见 web/src/lib/stage.ts 的文件头。
+   平板/桌面则按"可用宽度 / 限定的逻辑宽"缩放，避免整页变成巨物。
+
+   ⚠ 历史：这里原先是 `可用宽度 / 360`，360 只是**开发那台真机**的逻辑宽
+   （一加 9 Pro：1080/density480 = 360dp），换设备就偏 —— 别改回去。
+   调试可用 `?u=<数值>` 覆盖。 */
+/* React 版的挂载层：#root(display:contents) → .app → main → section[data-page]。
+   `.home{min-height:100%}` 要求**这条链上每一层都有确定高度**，断一层百分比就失效、
+   整页塌成只剩背景（实测两次踩坑：先只给 .home 写 100% → 塌；补了 .app 的高度、
+   漏了中间的 main → 还是塌）。规则集中在文件顶部 **S0 区块**。 */
+
+/* ---- 页面级转场：iOS 那种（前后两页同时在场，旧页往左让、新页从右推入）----
+   不是单页滑入 —— 单页那种旧页会瞬间消失，看着不像原生。
+   四个 keyframes = 进入/离开 × 前进/返回：前进时新页从右进、旧页往左退；
+   返回时反过来。缓动 cubic-bezier(.32,.72,0,1) 是 iOS 转场的味道。
+
+   ⚠️ **位移量不能写百分比**（2026-10-20 用户实报"旧页停在左侧空白区好几秒"）：
+   transform 的百分比相对**元素自身宽度**，而 `.page-slot` 是 `inset:0`（= 整个视口）。
+   手机上 30% 是 117px 还看不出来；1440 宽的桌面上就是 **432px** ——
+   旧页那一列（宽 430、居中在 x505）被推到 x73，而新页只有中间 430 宽是有背景的
+   （slot 本身透明），左侧那 432px 正好把旧页露出来，看着像"切完页它还赖在左边"。
+   所以位移改走 `--slide-w`：**跟随版心**而不是视口。
+     · 手机（视口 < 版心）：100% → 仍是整屏滑，与原来一致；
+     · 宽屏：版心的 1.1 倍（≈473px），刚好一格多一点，新旧页始终在同一列附近。
+   另加**离场淡出**：只有位移的话，旧页只要没被新页完全盖住就会露出来（上面就是这个），
+   淡出到 0 之后无论位置如何都不会被看见 —— 这也是原生 iOS push 的观感。
+   注意：动画期间容器上有 transform，会让内部的 position:fixed 子孙（#bgSheet）
+   暂时相对它定位 —— 只在切页那 320ms 内存在，期间不会去开面板，所以没影响；
+   但别把这套挂到常驻容器上。（全局 toast 宿主在 main.tsx 里、位于转场容器之外，
+   不受这条影响。） */
+/* 两个 slot 都必须是**绝对定位**、叠在 main 上。别给 .page-enter 加
+   `position:relative` —— 那会让当前页变成"由内容撑高"，而 .home 里全是绝对定位的
+   浮动层、撑不开它，`.home{min-height:100%}` 的百分比随之失效，整页塌成只剩背景
+   （实测踩过一次：加上 relative 之后立刻"什么都没有了只留背景"）。
+
+   **滚动**：slot 是 absolute + inset:0，高度被锁成一屏，所以滚动必须由 slot 自己承担
+   —— 之前给它写 `overflow:hidden`、外加 main 上的 overflow:hidden，
+   结果内页内容超出就被裁掉、又滚不动（用户实报"每个页面都不能滑动了"）。
+   main 上**不要**加 overflow.hidden：那会二阶裁切，且会让 slot 的滚动高度算不对。
+
+   ↑ 以上规则的**声明**已集中到文件顶部 S0 区块（main .page-slot），此处仅留说明。 */
+.page-enter{z-index:2}
+.page-leave{z-index:1;pointer-events:none}
+.page-leave-back{z-index:3}
+/* ⚠️ 这里**不要**给 `.page-slot` 铺底色来"盖住"离场页：
+   总览页的房间背景图挂在 `html` 上（`.v2-home` 自己是透明的），
+   一旦给 slot 一层纯色，房间背景会被整片盖掉。
+   离场页之所以会露在两侧空白区，根因是位移量按视口算（见上面那段），
+   解法是"位移跟版心 + 离场淡出"，不是遮挡。 */
+/* 手机：整屏横滑 + 离场淡出（位移用 --slide-w，见 .page-slot 处）。
+   离场必须淡出 —— 否则只要它没被新页完全盖住就会露出来一份残影。 */
+@keyframes qp-enter-fwd{from{transform:translateX(var(--slide-w));opacity:1}to{transform:translateX(0);opacity:1}}
+@keyframes qp-leave-fwd{from{transform:translateX(0);opacity:1}to{transform:translateX(calc(var(--slide-w) * -0.35));opacity:0}}
+@keyframes qp-enter-back{from{transform:translateX(calc(var(--slide-w) * -0.35));opacity:1}to{transform:translateX(0);opacity:1}}
+@keyframes qp-leave-back{from{transform:translateX(0);opacity:1}to{transform:translateX(var(--slide-w));opacity:0}}
+/* Keep both endpoints until cleanup so an outgoing page cannot snap back underneath the overview. */
+.page-enter-fwd{animation:qp-enter-fwd 320ms cubic-bezier(.32,.72,0,1) both}
+.page-leave-fwd{animation:qp-leave-fwd 320ms cubic-bezier(.32,.72,0,1) both}
+.page-enter-back{animation:qp-enter-back 320ms cubic-bezier(.32,.72,0,1) both}
+.page-leave-back{animation:qp-leave-back 320ms cubic-bezier(.32,.72,0,1) both}
+/* ---------- 宽屏（≥640px）：只做淡入淡出，不横滑 ----------
+   原因：内容被 --page-max 收进中间的 430 宽一列，左右都是空背景 ——
+   横滑时旧页会被推到这个空白区、且新页只有中间一列有内容盖不住它，
+   于是"切完页旧页还赖在左边"（2026-10-20 用户实报）。
+   宽屏本来也没有"前后页"的空间感，交叉淡入更接近桌面/原生的观感。
+   同名 @keyframes 在这里重定义 → 后写的胜出（media 命中时生效），
+   `.page-*-fwd/back` 那几条 animation 声明不用改。 */
+@media (min-width:640px){
+  @keyframes qp-enter-fwd{from{opacity:0}to{opacity:1}}
+  @keyframes qp-leave-fwd{from{opacity:1}to{opacity:0}}
+  @keyframes qp-enter-back{from{opacity:0}to{opacity:1}}
+  @keyframes qp-leave-back{from{opacity:1}to{opacity:0}}
+  .page-enter-fwd,.page-leave-fwd,.page-enter-back,.page-leave-back{
+    animation-duration:200ms;
+  }
+}
+@media (prefers-reduced-motion: reduce){
+  .page-enter-fwd,.page-leave-fwd,.page-enter-back,.page-leave-back{animation:none}
+  /* 原来只关了页面转场，其余动画/过渡照放 —— 系统里开了"减弱动态效果"的人
+     仍然会看到卡片展开、按钮缩放、toast 滑入。这里一并压掉（不影响功能）。 */
+  *,*::before,*::after{
+    animation-duration:.001ms !important;
+    animation-iteration-count:1 !important;
+    transition-duration:.001ms !important;
+    scroll-behavior:auto !important;
+  }
+}
+
+.home{
+  /* 单位换算见文件顶部 S0 区块：--u = 可用宽度 / 360（**不是 480**）。 */
+
+  position:relative;
+  width:100%;max-width:100vw;
+  box-sizing:border-box;
+  /* 纵向也要 hidden：只写 overflow-x:hidden 时，CSS 规范会把 overflow-y 的计算值
+     提升为 auto —— 于是任何亚像素溢出（.deck 的 top 由 calc 算出，会产生 448.0001
+     这类值，而 scrollHeight 取整）都变成"可滚动 1px"，表现为"总览页能多滑一点"。
+     这里显式压掉。已由 tools/layout-check.sh 的 P2 断言守护。
+     横向保持 hidden：背景图/浮动层溢出不该产生横向滚动。 */
+  overflow:hidden;
+  /* 注意不要写 calc(100% * N) —— 百分比在 min-height 里会被当相对高度算。 */
+  /* 高度：**body 已经有 padding-top: env(safe-area-inset-top)**，
+     所以这里只要"填满 body 的内容区"就行 → `100%`。
+
+     别再写 calc(100dvh - env(safe-area-inset-top))：那样会**多减一次**。
+     iOS 独立 Web App 里 100dvh 已经排除了底部安全区，再减 safe-top 会让 .home 比
+     内容区矮，屏幕最底下露出约一个 safe-bottom 的背景（用户实报「最底部还有一块」，
+     截图逐行采样实测 .deck 底边停在距屏幕底 95px/DPR3 ≈ 31.7 逻辑像素处，
+     正好对得上 iPhone 的 safe-area-inset-bottom 34px）。
+     `100vh - safe-top` 那行留着作兜底（PWA 里 vh = 物理整屏高，含状态栏那条带；
+     历史坑：曾经把 dvh 写在 vh 前面，等于 dvh 是死代码，.home 比可视区高出一条
+     状态栏，底栏被顶到折叠线以下 —— WebKit bug 254868 / 301994）。 */
+  min-height:calc(100vh - env(safe-area-inset-top, 0px));
+  min-height:100%;
+  margin:0;padding:0;
+}
+/* ---------- 触摸热区扩展（可访问性硬规则）----------
+   规则：**可点元素的视觉尺寸可以小，但命中区不得小于 44×44 CSS px**
+   （据 Apple HIG / WCAG 2.5.5）。移动端小控件点不准是本项目的高频抱怨来源。
+
+   实现：用**空的 ::before** 居中撑到至少 44px。
+   为什么用 ::before 而不是 ::after —— .mcb::after（勾选 ✓）与 .sw::after（滑块圆点）
+   已被占用，用 ::before 不冲突。
+
+   ⚠ 不能用的场景（会互相抢事件或热区被裁）：
+     ① 祖先有 overflow:hidden 且元素紧贴边缘（热区会被裁掉）；
+     ② 相邻可点元素的间距 < 44px（热区重叠，先点到的赢）；
+     ③ 元素本身非 position:relative（会改变包含块）。
+
+   ⚠️ **`.mcb` 已从这份名单里移出**（2026-10-20 实测）：任务行距只有 28u（320 宽）
+   ~34px（390 宽），44px 热区必然上下各压进相邻行一半。实测在两行正中间取点做
+   elementFromPoint，命中的是**下一行**的勾选框 → 想点"这条"实际切了"下一条"，
+   在开关任务的场景里属于写错数据。
+   **改为"撑到 27u"**：19u 的方块在触摸上偏小，27u 既比视觉尺寸大一圈、
+   又严格小于最小行距（320 宽短屏分支行高 28u），不会压进相邻行。
+   改这里必须保证 27u < `.tasklist .mrow` 的实际行高（现为 28u / 34u）。
+   已由 tools/layout-check.sh 的探针逐元素量测（见 docs/review/02-p0-触摸与可读性.md）。 */
+.idfold, .idring, .sw, .minibtn, .navhead .backbtn{position:relative}
+.idfold::before, .idring::before,
+.sw::before, .minibtn::before, .navhead .backbtn::before{
+  content:'';position:absolute;left:50%;top:50%;
+  transform:translate(-50%,-50%);   /* 纯色块，不含文字 —— 不触发 iOS 糊字 */
+  width:max(100%,44px);height:max(100%,44px);
+  background:transparent;
+}
+
+/* 浮动元素通用：position:absolute；坐标由各具体类给出（写死 dp 字面量，
+   不用 CSS 变量传坐标 —— 变量在内联 style 里对 calc 的替换曾出现失败） */
+.flt{position:absolute;left:0;top:0}
+.flt-l{display:contents}
+
+/* ---------- 3b. 左右两列圆钮（官方坐标，逐项对齐） ---------- */
+/* 左列：x=20，y=28/86/146/206 */
+/* 官方手机版（360dp）实测：左列 x=20 y=36.3/94.3/154.3/214.3 */
+.col-l .rbtn:nth-child(1){left:calc(var(--u)*20);top:calc(var(--u)*36.3)}
+.col-l .rbtn:nth-child(2){left:calc(var(--u)*20);top:calc(var(--u)*94.3)}
+.col-l .rbtn:nth-child(3){left:calc(var(--u)*20);top:calc(var(--u)*154.3)}
+.col-l .rbtn:nth-child(4){left:calc(var(--u)*20);top:calc(var(--u)*214.3)}
+/* 右列：x=298 y=36.3/94.3/154.3（官方手机版） */
+.col-r .rbtn:nth-child(1){left:calc(var(--u)*298);top:calc(var(--u)*36.3)}
+.col-r .rbtn:nth-child(2){left:calc(var(--u)*298);top:calc(var(--u)*94.3)}
+.col-r .rbtn:nth-child(3){left:calc(var(--u)*298);top:calc(var(--u)*154.3)}
+.rbtn{
+  position:absolute;
+  width:calc(var(--u)*42);height:calc(var(--u)*42);
+  border:0;border-radius:50%;
+  /* 左列四个圆钮：材质跟任务卡/底栏同一份（用户要求）。
+     原来是官方那不透明米色 --btn-l-bg(#F9F1E2)；圆钮里是彩色图标，
+     底透明后图标依然清楚（图标自带描边/实色）。
+     现在与资料卡共用"更白"那份 --panel-bg-strong（用户要求：圆钮背景跟资料卡一样）。
+     右列圆钮下面 .col-r .rbtn 会覆盖成官方纯黑蒙版（--btn-r-bg），那颗保持原样。 */
+  background:var(--panel-bg-strong);
+  backdrop-filter:var(--panel-blur);-webkit-backdrop-filter:var(--panel-blur);
+  display:flex;align-items:center;justify-content:center;
+  padding:0;cursor:pointer;
+  box-shadow:var(--sh-1);
+  transition:transform .12s;
+}
+/* 左侧圆钮：米白底 + 棕色图标（官方 #F9F1E2 / #BE6321） */
+.col-l .rbtn img{width:55%;height:55%;object-fit:contain}
+/* 右侧圆钮：**纯黑半透明蒙版** + 原色图标（用户要求"改成纯黑色，然后变透明"）。
+   为什么用纯黑而不是调一个"深褐色"：
+   - 纯黑蒙版只做一件事 —— 把背景**压暗**，不引入任何自己的色相。
+     于是它永远与暖黄房间背景协调（同色系明度变化），不会"跟背景一点都不搭"。
+   - 历史踩坑：曾按官方合成色 #B18E49 反解出 rgba(154,144,72,.45)（橄榄绿），
+     虽数学上叠回官方值，但那是在"纯色叠加"假设下成立的；实际背景是带渐变+
+     条纹的暖黄，橄榄绿与它并置就发脏发怪（用户反馈"变得更怪了"）。
+     教训：**给半透明元素选底色时，用中性色（黑/白）最稳**，
+     想让底色"带点颜色"就得接受它在复杂背景上不可控。
+   - alpha 取 0.28：实测 0.15 太淡（圆钮轮廓几乎看不出、图标像浮在空中），
+     0.42 太重（职业那个纯黑帽子会糊进底色，只剩火苗和帽檐）。0.28 居中。
+     合成后约 #8D6535（背景 #C48C4A 压暗 45%），层次够、又不抢图标。
+   - 保留 backdrop-filter 与 .qpanel/.fb-group 质感统一。 */
+.col-r .rbtn{
+  /* 底色是官方那层纯黑蒙版（--btn-r-bg，与白玻璃面板**故意不同**），
+     但模糊半径跟面板共用 token，避免以后调材质时这里漏掉。 */
+  background:var(--btn-r-bg);
+  backdrop-filter:var(--panel-blur);-webkit-backdrop-filter:var(--panel-blur);
+}
+/* 右列图标尺寸：**逐个设**，不要统一一个百分比（用户要求"3 个图标都大一点"）。
+   原因：三张图的"可见内容占画布比例"差很多（实测 alpha/几何包围盒）：
+     指南针  88% × 88%     内容基本占满
+     公文包  91% × 79%     横向满、纵向扁
+     手机    66.5% × 93.3% 竖长条（卡通版重绘后的实测值，旧线性版是 64.6% × 89.6%）
+   若统一 43%，可见内容高度分别只有 15.89 / 14.27 / 14.45dp —— 看起来都偏小，
+   且彼此不等大（公文包最扁、最显小）。
+   故按"**可见内容高度统一到 18dp**"反解各自盒子尺寸（= 18 / 内容高占比）：
+     指南针 18/0.88   = 20.45dp = 48.7%
+     公文包 18/0.79   = 22.78dp = 54.2%
+     手机   见下方（**唯一例外**，不按 18dp，用户要求再大一点）
+   这样三者可见高度都是 18dp（比原来 15.9dp 放大 13%），宽度也接近（13~21dp），
+   视觉体量一致；18/42 = 43% 的占空比，圆钮内留白仍然充足。
+   **手机是唯一例外（52.5%）**：按 18dp 反解是 45.9%（= 18/0.9333/42），
+   但手机是**竖长条**，同样"可见高度"下面积只有指南针的一半（12.8×18 vs 18×18），
+   用户实测反馈"有点小，放大一点"→ 提到 52.5%（可见 14.7 × 20.6dp，约 +14%）。
+   教训：**"统一可见高度"对长宽比差很多的图标不够用**，窄图要按面积/宽度补一点。
+   改尺寸时**要重新量包围盒**，别直接改百分比 —— 各图留白不同，同百分比不等大
+   （手机图标换成卡通版时包围盒从 89.6% 变 93.3%，百分比就跟着从 47.8% 降到 45.9%）。 */
+.col-r .rbtn img{object-fit:contain}
+.col-r .rbtn:nth-child(1) img{width:48.7%;height:48.7%}   /* 冒险：指南针 */
+.col-r .rbtn:nth-child(2) img{width:58%;height:58%}   /* 职业：圆形职业奖章（外圆可见直径约 79.6%，58% 盒 → 19.4dp） */
+.col-r .rbtn:nth-child(3) img{width:52.5%;height:52.5%}   /* 画面：手机（唯一例外，见上：竖长条要按面积补） */
+/* 第三颗现在是「明暗切换」（太阳 / 月亮 / 半明半暗，见 static/qp-icons/ctrl/theme-*.svg）。
+   三张图都是正方形构图、可见包围盒约 76~80%，比手机图"矮胖"——按可见面积给 58%
+   （同一条经验：统一高度对长宽比差很多的图标不够用）。 */
+.col-r .rbtn.theme-rbtn img{width:58%;height:58%}
+.rbtn:active{transform:scale(.94)}
+/* 官方圆钮没有"选中态"：所有钮同底色 + 原色图标。
+   选中仅用轻微白色描边提示，不改底色（改底色与官方观感差很远）。 */
+.rbtn.on{box-shadow:0 0 0 calc(var(--u) * 2) rgba(255,255,255,.85),var(--sh-1)}
+.rbtn.on img{filter:none}
+
+/* 左上角第 1 个圆钮（#btnScene）**不再是"返回"**：总览页是根页面，返回无处可去，
+   历史上它是置灰死键（`.rbtn:disabled` 那条已随之删除）。现在它是"切换房间背景"，
+   所以照常参与 .rbtn 的按压反馈，但**不参与选中态**：
+   JS 给 tabbar 按钮刷 .on 时按 id 跳过它（否则总览页它常驻白环、又比其他钮大一圈）。
+   图标 = 官方黄衣 off_r1_tshirt（用户指定），**两处单独调**（均实测截图对比过）：
+   ① 尺寸 58.5%（不是左列统一的 55%）：该图内容包围盒 87.5%×71.9%，比其余左列图标
+      （~84%×86%）宽而扁；沿用 55% 时可见 20.2×16.6dp，比齿轮/日记（19.3×19.3dp）
+      明显小一圈。按**可见面积相等**反解 = 55% × √(0.711/0.629) ≈ 58.5%
+      （与右列手机图"按面积补"同一条经验：统一高度对长宽比差很多的图标不够用）。
+   ② 滤镜 brightness(.9) saturate(1.25)：原图是给右列深色钮配的亮黄 #FFE45C，
+      直接放在左列米白钮（#F9F1E2）上对比度极低、发飘发白；压暗加饱和后成金黄，
+      既保住"黄衣服"的观感，又与旁边三个棕图标（#BE6321）体量一致。
+      没走"整图染棕"（`brightness(0) invert(...)` 那套）—— 那是另一颗红棕色衣服，不是黄的了。 */
+/* 用户要求"衣服颜色跟左列其他图标一样"：不再用官方黄色 off_r1_tshirt + 提亮滤镜，
+   换成同色系的棕色素材 off_l1_tshirt.png（由官方素材改色而来：保留 alpha 与明暗结构，
+   色相/亮度按左列官方图标实测基色 #BD6221、亮度 ~106 重映射，色差 ΔRGB≈(2.6,1.1,0)）。
+   尺寸 58.5% 保持不动 —— 那是按衣服轮廓调过的，与其他图标的视觉大小一致。 */
+#tabbar #btnScene img{width:58.5%;height:58.5%}
+
+/* 房间背景选择面板（#bgSheet，点左上角黄衣圆钮打开）
+   22 张 = 自动 + 5 套官方房间场景 + 16 款官方「装扮→背景」家居背景（含动态的「花田诗意」）；
+   缩略图直接复用页面背景图（同一 URL，浏览器只下载一次，开面板不会额外占带宽）。
+   面板贴底、暖色卡片底（跟资料卡/任务面板一套色），最高 76vh 内部滚动。 */
+#bgSheet{position:fixed;inset:0;z-index:30;display:none}
+#bgSheet.on{display:block}
+#bgSheet .bgmask{position:absolute;inset:0;background:rgba(0,0,0,.42)}
+/* 面板打开时，**系统绘制的状态栏带**也要跟着压暗：`.bgmask` 是 DOM 图层，
+   盖不到那条带（iOS 独立窗口 / Android PWA 都一样），不处理就会页身暗了、
+   顶部还亮一条（用户实报）。颜色由 App.tsx 按同一遮罩比例算好写进
+   --qp-sheet-statusbar；iOS 26+ 采样的是 html 的 background-color，
+   所以这里必须把 html 的底色也换掉（房间背景图盖满视口，平时这色不可见）。 */
+html[data-sheet="open"]{background-color:var(--qp-sheet-statusbar,#000)}
+#bgSheet .bgpanel{
+  position:absolute;left:0;right:0;bottom:0;
+  /* 宽屏下不要满屏拉开：与内页同一版心居中（否则 1440 宽时缩略图铺满整屏）。 */
+  margin-left:auto;margin-right:auto;
+  max-width:calc(var(--page-max) + 2 * calc(var(--u) * 12));
+  max-height:76vh;
+  max-height:76dvh;   /* vh 在前、dvh 在后（全项目同一约定） */
+  display:flex;flex-direction:column;
+  padding:calc(var(--u) * 12) calc(var(--u) * 12)
+          calc(var(--u) * 12 + env(safe-area-inset-bottom, 0px));
+  background:var(--card);border-radius:calc(var(--u) * 16) calc(var(--u) * 16) 0 0;
+  box-shadow:0 -6px 24px rgba(80,50,10,.28);
+}
+#bgSheet .bghead{
+  display:flex;align-items:center;justify-content:space-between;
+  font-weight:650;font-size:calc(var(--u) * 14);color:var(--strong);
+  padding:0 calc(var(--u) * 2) calc(var(--u) * 10);
+}
+#bgSheet .bghead button{
+  border:0;background:none;color:var(--sub);font-size:calc(var(--u) * 13);
+  padding:calc(var(--u) * 2) calc(var(--u) * 4);
+}
+#bgSheet .bggrid{
+  /* 列数按可用宽度自适应（原来写死 3 列）：缩略图是 aspect-ratio:15/32 的竖图，
+     固定 3 列在 1440 宽下每张被拉到 465×991 —— 比整个面板还高，一屏只能看一张。
+     按 96u 最小宽度自动增列后：320 宽 3 列、430 宽 4 列、1440 宽 12 列。
+     面板本身仍限宽（见 .bgpanel 的 max-width）。 */
+  /* 最小列宽 88u：320 宽时内容盒 290 → (290-16)/3 = 91px 刚好 3 列（与原来写死的 3 列一致），
+     430 宽 → 4 列；平板/桌面面板限宽后仍是 4 列。
+     取 96u 时 320 会掉到 2 列、每张 141px，比原设计臃肿。 */
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(calc(var(--u) * 88),1fr));
+  gap:calc(var(--u) * 8);overflow-y:auto;overscroll-behavior:none;
+  /* 选中态是给缩略图**向外**画一圈 box-shadow（见下面的 .bgtile.on），左右各扩 2u。
+     容器不给内边距的话，最左列的框会被左边裁掉、最右列的被右边裁掉 ——
+     用户实报「左边选中以后左边框没了，右边也是」。留 3u 内边距把这点空间让出来。 */
+  padding:calc(var(--u) * 3);
+}
+#bgSheet .bgtile{
+  border:0;background:none;padding:0;font:inherit;
+  display:flex;flex-direction:column;align-items:center;gap:calc(var(--u) * 3);
+}
+#bgSheet .bgthumb{
+  width:100%;aspect-ratio:15 / 32;object-fit:cover;display:block;
+  border-radius:calc(var(--u) * 8);box-shadow:var(--sh-1);background:#E9E2D4;
+}
+#bgSheet .bgtile.on .bgthumb{box-shadow:0 0 0 calc(var(--u) * 2) var(--accent)}
+/* 「随机」封面：三张背景小卡扇形摊开 + 中间「换一换」图标。
+   用户要求封面里不放字（名字写在下面 .bgname），所以这里纯装饰。
+   小卡是 <img>、图标是 SVG，旋转不会踩 iOS 文字被合成层糊掉那条（见 FRONTEND_PITFALLS）。 */
+#bgSheet .randomthumb{
+  position:relative;overflow:hidden;
+  background:
+    radial-gradient(90% 55% at 15% 0%, #FFF7E6 0%, rgba(255,247,230,0) 70%),
+    radial-gradient(90% 60% at 95% 100%, #F9DFB6 0%, rgba(249,223,182,0) 72%),
+    linear-gradient(168deg,#FFF9ED 0%,#F5E2C3 100%);
+}
+/* 稀稀拉拉的彩色小圆点：给"随机"一点跳脱感，密度/透明度都压低，不抢小卡 */
+#bgSheet .randomthumb::before{
+  content:'';position:absolute;inset:0;
+  background-image:
+    radial-gradient(circle, rgba(255,153,15,.34) 0 1.3px, transparent 1.6px),
+    radial-gradient(circle, rgba(214,166,255,.30) 0 1.1px, transparent 1.4px),
+    radial-gradient(circle, rgba(120,200,170,.28) 0 1.1px, transparent 1.4px);
+  background-size:20px 24px, 26px 30px, 30px 22px;
+  background-position:2px 3px, 11px 7px, 17px 15px;
+}
+#bgSheet .rt-card{
+  position:absolute;top:9%;width:46%;height:58%;object-fit:cover;
+  border-radius:calc(var(--u) * 7);
+  border:calc(var(--u) * 1.5) solid rgba(255,255,255,.94);
+  box-shadow:0 calc(var(--u) * 3) calc(var(--u) * 8) rgba(110,65,10,.22);
+}
+#bgSheet .rt-card-1{left:-5%;transform:rotate(-11deg);z-index:1}
+#bgSheet .rt-card-2{right:-5%;transform:rotate(11deg);z-index:1}
+#bgSheet .rt-card-3{
+  left:0;right:0;margin-left:auto;margin-right:auto;top:6%;width:48%;height:60%;
+  z-index:2;transform:rotate(-1.5deg);
+}
+#bgSheet .rt-badge{
+  position:absolute;left:0;right:0;bottom:calc(var(--u) * 14);
+  margin-left:auto;margin-right:auto;
+  width:calc(var(--u) * 30);height:calc(var(--u) * 30);border-radius:50%;
+  display:flex;align-items:center;justify-content:center;
+  color:var(--accent);background:#FFFDF7;
+  box-shadow:0 calc(var(--u) * 4) calc(var(--u) * 10) rgba(120,70,10,.26),
+             0 0 0 calc(var(--u) * 2) rgba(255,255,255,.6);
+  z-index:3;
+}
+#bgSheet .rt-badge svg{width:56%;height:56%}
+#bgSheet .rt-spark{
+  position:absolute;width:calc(var(--u) * 6);height:calc(var(--u) * 6);
+  background:#FFD98A;opacity:.9;pointer-events:none;z-index:3;
+  clip-path:polygon(50% 0,61% 39%,100% 50%,61% 61%,50% 100%,39% 61%,0 50%,39% 39%);
+}
+#bgSheet .rt-spark-1{left:7%;top:5%}
+#bgSheet .rt-spark-2{right:8%;top:34%;width:calc(var(--u) * 5);height:calc(var(--u) * 5);background:#FFB9C9}
+#bgSheet .rt-spark-3{left:10%;bottom:13%;width:calc(var(--u) * 4.5);height:calc(var(--u) * 4.5);background:#A9D8FF}
+/* 「动态」角标：压在缩略图右上角。缩略图是 15/32 的竖图，用 absolute 定位到图内，
+   所以 .bgtile 要 relative —— 定位基准是整张 tile，角标靠 `top:3u + right:3u` 贴图角。 */
+#bgSheet .bgtile{position:relative}
+#bgSheet .bgvideo{
+  position:absolute;right:calc(var(--u) * 5);top:calc(var(--u) * 5);
+  padding:calc(var(--u) * 1) calc(var(--u) * 5);border-radius:999px;
+  font-size:calc(var(--u) * 9);font-weight:650;line-height:1.5;
+  color:#fff;background:linear-gradient(135deg,#7BCBFF,#5AA6F5);
+  box-shadow:0 1px 4px rgba(20,60,120,.35);pointer-events:none;
+}
+#bgSheet .bgname{
+  max-width:100%;font-size:calc(var(--u) * 10.5);color:var(--text);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+#bgSheet .bgtip{
+  padding-top:calc(var(--u) * 10);color:var(--sub);
+  font-size:calc(var(--u) * 10.5);line-height:1.55;
+}
+
+/* ---------- 4. 资料卡（官方 x=74 y=26 207×46） ---------- */
+.idcard{
+  left:calc(var(--u) * 74);
+  top:calc(var(--u) * var(--top-card));
+  width:calc(var(--u) * 207);
+  /* 高度**不写死**、由内容撑（`.idtop` 40u + 上下 padding 6u = 46u = --h-card）：
+     之前写死 46u 又把 .idtop 设成 46u，内容 52u 撑破胶囊 → 头像/状态环相对卡片背景
+     整体错位（用户实报）。 */
+  display:flex;flex-direction:column;
+  padding:calc(var(--u) * 3) calc(var(--u) * 8) calc(var(--u) * 3) calc(var(--u) * 3);
+  /* 顶部「QQ宠物托管」资料卡：材质同任务卡/底栏（用户要求），原来是 --card(#F9EFDE 不透明)。
+     用户后续要求"这个胶囊再白一点（透明度调低）"、"左边的 4 个按钮的背景跟它一样"
+     → 与左列圆钮共用 --panel-bg-strong(.80)；任务卡/底栏仍走 --panel-bg(.62)。
+     展开态沿用同一个背景。 */
+  background:var(--panel-bg-strong);
+  backdrop-filter:var(--panel-blur);-webkit-backdrop-filter:var(--panel-blur);
+  /* 圆角 = 胶囊圆角（高/2）；展开态**沿用同一个圆角**，不改成小圆角 */
+  border-radius:calc(var(--u) * var(--h-card) / 2);
+  box-shadow:var(--sh-1);
+  box-sizing:border-box;
+  /* 展开态行区的高度：**唯一数字源**。V2（正常文档流布局）要用等量负下边距
+     把这部分高度"吃掉"，两个值必须严格相等，否则收起/展开时会推挤下方
+     （见 overview-v2.css 的 .v2-home .idcard.open）。 */
+  --idrows-h:calc(var(--u) * 133);
+}
+/* 展开态（点右侧状态环）：胶囊原位向下展开，把体力/清洁/心情三行显示在名字下面 ——
+   官方就是这么做的手势（2026-09-28 真机实测：点环后卡片原位展开、没有遮罩/弹窗，
+   页面其它部分照常可见；点行右侧 › 才进游戏自己的详情页，点底部 ^ 收起）。
+   **宽度一律不变**（用户要求：展开时右边别被撑大；官方实拍展开态其实比胶囊宽
+   207→224u，这里不跟），只是下面的行区高度从 0 长出来；背景材质和圆角也都不动。 */
+.idcard.open{
+  z-index:6;                     /* 盖住下面的等级条/胶囊行 */
+}
+.idcard .idtop{
+  display:flex;align-items:center;gap:calc(var(--u) * 6);
+  height:calc(var(--u) * (var(--h-card) - 6));flex:none;   /* 46 - 上下 padding 6 = 40 */
+}
+/* 行区：高度 0 → 展开高度做动画（官方的"展开"就是这个手感；别用 display:none 硬切，
+   那样卡片会瞬间跳高、用户实报"展开动画不对"）。 */
+.idrows{
+  height:0;overflow:hidden;
+  transition:height .22s cubic-bezier(.22,.61,.36,1);
+}
+/* 行区高度：3 行 × 37.5u + 20u 收起箭头区（官方展开态卡片 34.3..214 = 179.7u 高，
+   = 46u 头部 + 133.7u 行区）。**尺寸全按官方原图量**（`qqpet_assets/01_ui_screenshots/
+   05_pet_status.png` 1080×2412，÷3 = CSS px，而页面的 --u = 100vw/360 正好等于 CSS px；
+   早先误按 ÷2.769（390 宽）量，整体大了 8%，字号/行距/条粗全偏 —— 用户实报）。 */
+.idcard.open .idrows{height:var(--idrows-h)}
+/* 官方：头部（46u）与第一行中心（99.4u）之间有 3.3u 间隙。用 margin 加在第一行上，
+   收起态因为容器 height:0 + overflow:hidden 不受影响。 */
+.idrows .prow:first-child{margin-top:calc(var(--u) * 3.3)}
+.idcard .prow{
+  display:flex;align-items:center;
+  height:calc(var(--u) * 37.5);      /* 官方行距 37.5u（三行中心 99.4 / 136.9 / 175.5） */
+  padding:0 calc(var(--u) * 7) 0 calc(var(--u) * 5.5);
+}
+.pico{width:calc(var(--u) * 17);height:calc(var(--u) * 17);flex:none;object-fit:contain}
+.pname{font-size:calc(var(--u) * 12);font-weight:400;color:var(--strong);margin-left:calc(var(--u) * 0.8);flex:none}
+/* 数值字号 12u 与官方一致；**字重必须常规**（官方墨宽 12px / 笔划 1.5px；写 680 会变成
+   15px / 2.0px —— 明显比官方粗且宽，还把进度条往右挤，用户实报）。
+   不用 tabular-nums：等宽数字比官方（比例数字）宽 1~2u，列宽已有 min-width:20u 兜底，
+   "92→100" 切换时进度条不会跳。 */
+.pval{
+  font-size:calc(var(--u) * 12);font-weight:400;color:var(--strong);
+  margin-left:calc(var(--u) * 6);min-width:calc(var(--u) * 20);
+  font-variant-numeric:normal;
+}
+.pbar{
+  flex:1;height:calc(var(--u) * 4);border-radius:999px;   /* 官方条厚 4u（不是 5u） */
+  background:rgba(120,90,40,.28);overflow:hidden;margin-left:calc(var(--u) * 8);
+}
+.pbar>i{display:block;height:100%;border-radius:999px;transition:width .35s}
+.pbar>i.e{background:var(--energy)}
+.pbar>i.c{background:var(--clean)}
+.pbar>i.m{background:var(--mood)}
+/* 行右侧「›」：官方点它进游戏自己的详情页（心情值/体力值…），本工具没有那些页面，
+   只作视觉还原、不绑事件（别做成点了没反应的假按钮，所以 pointer-events:none）。 */
+.pchev{
+  flex:none;margin-left:calc(var(--u) * 10);color:#C0AE8E;
+  font-size:calc(var(--u) * 11);line-height:1;pointer-events:none;
+}
+/* 展开态底部中央的 ^ 收起箭头（官方底部同款）。它放在 .idrows 里面，
+   跟着行区一起"长出来"，不是 display 切换硬弹出来。 */
+.idfold{
+  display:flex;width:100%;height:calc(var(--u) * 17);   /* 官方：箭头区 ~17u，^ 居中 */
+  align-items:center;justify-content:center;
+  border:0;background:none;padding:0;
+}
+.idfold svg{width:calc(var(--u) * 8.4);height:calc(var(--u) * 4.3)}   /* 官方 ^ 实测 8.4×4.3u */
+.idfold path{stroke:#B9A585;stroke-width:2.2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.petnone{color:var(--sub);font-size:calc(var(--u) * 11.5);padding:calc(var(--u) * 2) calc(var(--u) * 9) 0}
+.avatar{
+  width:calc(var(--u) * 40);height:calc(var(--u) * 40);
+  border-radius:50%;flex:none;background:#ffedd5;
+  overflow:hidden;display:flex;align-items:center;justify-content:center;
+}
+.avatar svg{display:block;width:100%;height:100%}
+/* 头像用官方表情图（static/qp-icons/official/mood_smile.png，160×160，四周留白约 5%）：
+   略微放大让表情填满圆形框，同时保留一点呼吸感（留白比 cap_paw 小，故只放大 5%） */
+.avatar img{display:block;width:106%;height:106%;object-fit:contain}
+.avatar.on{box-shadow:0 0 0 2px var(--ok)}
+.avatar.off{box-shadow:0 0 0 2px #ef4444}
+.idtxt{flex:1;min-width:0}
+.idname{
+  font-weight:680;font-size:calc(var(--u) * 13);line-height:1.15;
+  color:var(--strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.idsub{
+  font-size:calc(var(--u) * 10);color:var(--sub);line-height:1.2;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+/* 状态环：官方资料卡右侧的**三层同心进度环** —— 外圈=体力(蓝)、中圈=清洁(绿)、
+   内圈=心情(橙)，每圈按 0~100 画弧、未满那段是灰底（官方实拍
+   qqpet_assets/01_ui_screenshots/02_pet_home.png；点开后的体力/清洁/心情面板见
+   05_pet_status.png）。数值来自 runs/status_cache.json（护理巡检 OCR 状态面板写入），
+   没读到 = 三圈全灰。点环 = 官方交互：**胶囊原位向下展开**显示三行数值（见 .idcard.open）。
+   历史教训：早先是一条 conic-gradient 的固定比例三色块（绿 70%/橙 18%/蓝 12%），
+   只是"看着像官方"，实际既不是三个圈也不随数据变——别再改回那种画法。 */
+.idring{
+  width:calc(var(--u) * 27);height:calc(var(--u) * 27);
+  flex:none;padding:0;border:0;background:none;line-height:0;
+  -webkit-tap-highlight-color:transparent;
+}
+.idring svg{display:block;width:100%;height:100%;transform:rotate(-90deg)}
+/* 弧粗：官方径向实测 2.7~2.9u（含抗锯齿）；viewBox 40 渲染成 27u ⇒ 1u = 1.4815 vb，
+   取 3.3 vb（≈2.2u 几何 + 抗锯齿 ≈ 2.8u）。
+   原来写 2.6（= 1.76u）明显比官方细，用户实报。 */
+.idring circle{fill:none;stroke-width:3.3}
+/* 未满那段（官方是明显的灰弧，不能画得太淡——太淡在米白卡上等于看不见，
+   实测 rgba(...,.18) 在截图里完全看不出缺口） */
+.idring .trk{stroke:rgba(120,90,40,.30)}
+.idring .arc{stroke-linecap:round;transition:stroke-dashoffset .45s ease}
+.idring .arc.e{stroke:var(--energy)}
+.idring .arc.c{stroke:var(--clean)}
+.idring .arc.m{stroke:var(--mood)}
+
+
+
+/* ---------- 5. 胶囊两行（官方 y=86 三颗 + y=126 两颗，每颗 67×28 间距 4） ---------- */
+.caps{
+  /* 与资料卡同宽同左右缘（官方：资料卡 74~281，胶囊区 74~283，右缘基本齐平）。
+     行内三颗等分（官方每颗 67.1dp），gap 4dp -> (207-8)/3 = 66.3dp。
+     纵向位置由 --top-caps 推出，行间距 = --gap-top（与资料卡→胶囊、
+     胶囊→任务面板同一个值，见 token 区）。 */
+  left:calc(var(--u) * 74);
+  width:calc(var(--u) * 207);
+  top:calc(var(--u) * var(--top-caps));
+  display:flex;flex-direction:column;
+  gap:calc(var(--u) * var(--gap-top)) 0;
+}
+.caps-row{display:flex;gap:calc(var(--u) * 4)}
+/* 两行都等分，保证左右缘与资料卡对齐（不再按内容自适应 -> 右边参差） */
+.caps-row .cap{flex:1 1 0;min-width:0}
+
+.cap{flex:0 1 auto;min-width:calc(var(--u) * 63)}
+.caps-row:nth-child(2) .cap{flex:0 0 auto}
+
+.cap{
+  /* 官方结构：图标在胶囊【外面】且比胶囊大（22.3 vs 19.7dp），上下凸出；
+     图标左缘 = 胶囊左缘（胶囊左端被图标压住）。
+     .cap 高 = 图标高 23dp；::before 画 20dp 胶囊体，垂直居中。 */
+  position:relative;
+  display:flex;align-items:center;
+  height:calc(var(--u) * var(--h-cap));
+  padding:0;box-sizing:border-box;
+  color:var(--cap-fg);
+}
+.cap::before{
+  content:"";position:absolute;
+  left:0;right:0;
+  top:50%;transform:translateY(-50%);
+  height:calc(var(--u) * 20);
+  /* 材质 = 右侧圆钮那一套：纯黑半透明蒙版 + 同一份毛玻璃模糊（--panel-blur）。
+     背景色走 --cap-bg -> --mask-black，**明暗模式同一个值**，不随主题变。 */
+  background:var(--cap-bg);
+  backdrop-filter:var(--panel-blur);-webkit-backdrop-filter:var(--panel-blur);
+  border-radius:calc(var(--u) * 10);
+  /* 原本这里是"官方金色胶囊"的白色内高光（inset 0 1px 2px rgba(255,255,255,.28)）。
+     换成黑色蒙版后必须去掉：高光把上半部提亮成灰蒙蒙一片，跟右圆钮那种
+     "平整压暗"的观感不一致（用户要求两边材质一样）。右圆钮也没有这层高光。 */
+  z-index:0;
+}
+/* 图标底垫：官方图标直接压在黑色胶囊上，爪子/字母/钻石的透明孔会漏出胶囊底色，
+   而且这三个的透明内容比圆形图标矮，六个图标看着大小不一。统一垫一枚 23dp
+   奶油圆（与页面 --card 同色系），把孔填平、外轮廓拉齐成同一套徽章。
+   23 而不是 22：圆盘与胶囊行高齐平，外圈留给进度环（.cring），
+   环才不会压到罗盘银边/饼干外沿这些铺满圆盘的图标上。
+   只作用于 .caps 里的数据胶囊，别影响缩略图那条同名的 .cap。 */
+.caps .cap::after{
+  content:"";position:absolute;
+  /* top 用 0 而不是 50% + translateY(-50%)：胶囊高也是 23u，两者本来就同高；
+     50% 平移在非整数行高下会被浏览器按半像素取整，圆垫相对图标偏半格
+     （实测 390 宽下圆垫比图标高约 .5px，六个徽章看着都没居中）。 */
+  left:calc(var(--u) * -1);top:0;
+  width:calc(var(--u) * 23);height:calc(var(--u) * 23);
+  border-radius:50%;z-index:1;pointer-events:none;
+  background:radial-gradient(circle closest-side at 50% 42%,
+    #FFFEF9 0%,#FFF9EA 58%,#F8EACA 86%,#F3E2BE 100%);
+  box-shadow:0 calc(var(--u) * .5) calc(var(--u) * 1.1) rgba(16,10,0,.16);
+}
+/* 文字层：占满胶囊体区域，水平+垂直居中（进度环 .cring 绝对定位在图标外圈） */
+.cap .capbody{
+  position:relative;z-index:1;
+  flex:1;min-width:0;height:100%;
+  display:flex;align-items:center;justify-content:center;
+  gap:calc(var(--u) * 2);
+  padding-left:calc(var(--u) * 2);
+  padding-right:calc(var(--u) * 4);
+}
+.cap .cico{
+  width:calc(var(--u) * 23);height:calc(var(--u) * 23);
+  flex:none;position:relative;z-index:2;object-fit:contain;
+  /* 左缘与奶油圆垫（.caps .cap::after，left -1u）对齐：图标、圆垫、进度环
+     三者同一条左边线，圆心自然重合。原先 -1.5u 是为了对齐胶囊圆头圆心，
+     但那会让图标相对圆垫左偏 .5u，徽章的奶油边一圈不等宽。 */
+  margin-left:calc(var(--u) * -1);
+}
+/* PK 字母和钻石的透明内容比圆形图标矮，等比缩一点，才和圆垫留出同样的呼吸位 */
+.caps .cap .cico-pk{transform:scale(.83)}
+.caps .cap .cico-gem{transform:scale(.92)}
+.cap .cval{
+  font-weight:680;font-size:calc(var(--u) * 10.5);color:#fff;
+  font-variant-numeric:tabular-nums;white-space:nowrap;
+  flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;
+  letter-spacing:-.02em;text-align:center;line-height:1;
+}
+.cap .cunit{
+  font-size:calc(var(--u) * 8.5);color:rgba(255,255,255,.85);
+  white-space:nowrap;flex:0 1 auto;min-width:0;overflow:hidden;
+  text-overflow:ellipsis;max-width:46%;line-height:1;
+}
+/* 图标外圈进度环（踩踩 / PK / 冒险 / 学习+打工）。
+
+   位置 = 奶油圆垫（.caps .cap::after，23dp）自己的外沿：left -1u、top 居中，
+   直径同为 23u，再用 radial-gradient 遮罩挖空中间 1.5u 的环带。环画在圆垫
+   **上**（z-index 3），24u 的图标内容（圆垫内径约 10u）不会越过环带内径
+   （10u），所以不会切到罗盘银边/饼干外沿。
+
+   **为什么不做胶囊内横条**：条的两端永远贴着胶囊的圆弧收口，短胶囊尤其
+   在 100% 时像"顶出去"了（用户两次截图指出）。环挂在图标徽章上，天然
+   不跟胶囊轮廓打架，也让两块文字区回到干净的居中。
+
+   --p 由 TSX 以内联样式传入（0~100%）。渐变首尾同色（#F0911E），
+   满进度时 0%/100% 接缝不可见；轨道是暖棕半透明，压在奶油圆垫边缘
+   读作一圈浅槽。 */
+.cap .cring{
+  --p:0%;
+  position:absolute;z-index:3;pointer-events:none;
+  left:calc(var(--u) * -1);top:0;
+  width:calc(var(--u) * 23);height:calc(var(--u) * 23);
+  border-radius:50%;
+  background:conic-gradient(
+    #F0911E 0%,
+    #FFE09A calc(var(--p) * .4),
+    #FFB440 calc(var(--p) * .72),
+    #F0911E var(--p),
+    rgba(124,88,46,.22) var(--p));
+  -webkit-mask:radial-gradient(farthest-side,
+    transparent calc(100% - calc(var(--u) * 1.5)),
+    #000 calc(100% - calc(var(--u) * 1.5)));
+  mask:radial-gradient(farthest-side,
+    transparent calc(100% - calc(var(--u) * 1.5)),
+    #000 calc(100% - calc(var(--u) * 1.5)));
+}
+/* 长数值单独收小，避免裁字（冒险计数到三位数时 9u 正好顶出省略号） */
+.cap .cval#coins{font-size:calc(var(--u) * 9)}
+.cap .cval#advTxt{font-size:calc(var(--u) * 8.5)}
+.cap .cval#swTxt,.cap .cval#expTxt,.cap .cval#visitTxt,.cap .cval#pkTxt{font-size:calc(var(--u) * 9)}
+/* 金币的最后更新时刻在 67dp 胶囊里放不下（官方金币胶囊也只放数值），隐藏 */
+.cap .cunit#coinsAt{display:none}
+
+/* ---------- 5b. 中部场景层（官方是 3D 宠物；这里放任务队列） ---------- */
+.scene{
+  /* 内容区（74~281，与资料卡同宽）。高度按内容自适应 —— 原来用 bottom 固定
+     撑到页面底部，任务少时下方留大片空白（截图反馈）。
+     顶 = --top-scene（= 胶囊区底 + --gap-top），与上面两处间距一致。
+
+     高度按内容自适应，外加一条**上限**：到「底栏上方留 16u 缝」为止。
+     ⚠️ 别只减到"刚好不重叠" —— **差 0 就是贴死**，看着仍然像重合。
+     用户两次截图指出任务列表压在底栏的弧形面板上，像素扫描也确认两者之间
+     只有约 4 逻辑 px 的过渡带、中间没露出任何背景。所以这里多减 16u。
+     （更早删过一次 max-height：那次它写成 `-135u`（= 底栏顶），而且内容根本没超出
+     所以没触发 —— 那条属于"加了没用"；但"留缝"这条是必须的。）
+     放在基础规则而不是媒体查询里：max-height 只在内容真的超出时才生效，
+     所以高屏不触发、行为不变；一旦触发就保证有缝。 */
+  left:calc(var(--u) * 74);
+  width:calc(var(--u) * 207);
+  top:calc(var(--u) * var(--top-scene));
+  max-height:calc(100% - calc(var(--u) * var(--top-scene)) - calc(var(--u) * 135) - calc(var(--u) * 16));
+  display:flex;flex-direction:column;
+  overflow:hidden;
+}
+/* 任务队列面板：占据场景层剩余空间，可滚动 */
+.qpanel{
+  position:relative;
+  display:flex;flex-direction:column;
+  /* 材质见 :root 的 --panel-bg/--panel-blur；顶部叠一层很淡的高光渐变，
+     让玻璃面有"受光"的方向感，不至于平得像一块色块。 */
+  background:linear-gradient(180deg,rgba(255,255,255,.20),rgba(255,255,255,0) 45%),var(--panel-bg);
+  /* 圆角：14 -> 22dp（用户要求"更圆一点"）。选 22 是因为右边那两粒胶囊 .fb-group 是 25dp，
+     同屏看着是一套；再大就变成胶囊形了。要调只改这个数（比如 18 更收敛 / 26 更圆）。
+     .qpanel 有 overflow:hidden，圆角会直接把里面的任务行裁出来，不用给行另加圆角。 */
+  border-radius:calc(var(--u) * 22);
+  /* 内边距按圆角配比：圆角 22u 时上下 8u / 左右 9u 会让标题和行贴着圆角走
+     （用户："这些东西离那个圆角的卡片边框就感觉不是很适配"）→ 收到 14u / 16u / 12u，
+     视觉上内容才"住在卡片里"。改圆角时记得一起看这里（经验值 ≈ 圆角的 0.6~0.7 倍）。 */
+  padding:calc(var(--u) * 14) calc(var(--u) * 16) calc(var(--u) * 12);
+  backdrop-filter:var(--panel-blur);-webkit-backdrop-filter:var(--panel-blur);
+  /* 细白边 + 内高光把面板从背景里"拎"出来；只靠半透明底时边缘会糊进房间图。 */
+  border:1px solid rgba(255,255,255,.34);
+  box-shadow:var(--sh-1),inset 0 1px 0 rgba(255,255,255,.55);
+  overflow:hidden;
+  z-index:2;                 /* 面板在下 */
+}
+
+/* ---------- 5c. 右功能栏（官方 x=414，y=335/405/495，50×70） ---------- */
+.funcbar{
+  position:absolute;
+  left:calc(var(--u) * 294);
+  /* top = 右列第三颗圆钮的底 + **两倍半圆钮间距**（用户要求，不再与任务列表底端对齐）。
+     算一下：第三钮 top 154.3u + 高 42u = 196.3u；圆钮之间的空隙
+     16u（第 1→2）/ 18u（第 2→3），取 17u → 2.5 倍 42.5u → 196.3 + 42.5 ≈ 238.8u。
+     （调这个值时只改这一个数即可：几倍间距 = (top − 196.3) / 17。）
+     原来这里是 190u（旧版 CSS 里的默认值，运行时由 place() 覆盖），
+     而 190 < 196.3，所以会压住第三颗圆钮。 */
+  top:calc(var(--u) * 238.8);
+  width:calc(var(--u) * 50);
+  z-index:5;
+  display:flex;flex-direction:column;
+  gap:calc(var(--u) * 20);   /* 官方：两段之间空 20dp */
+}
+/* 分组容器承载磨砂底与圆角：组内按钮无缝连成一个胶囊体。
+   官方 View 树就是两段（上段 feed+shower 共用容器、下段 friend 独立）。 */
+.fb-group{
+  /* 材质 = :root 的 --panel-bg / --panel-blur，跟任务卡 .qpanel、底栏 .deck 同一份代码
+     （原来是自己写死的 rgba(255,255,255,.55)，比那两块略透一点）。 */
+  display:flex;flex-direction:column;
+  background:var(--panel-bg);
+  backdrop-filter:var(--panel-blur);-webkit-backdrop-filter:var(--panel-blur);
+  border-radius:calc(var(--u) * 25);
+  box-shadow:var(--sh-1);
+  overflow:hidden;
+}
+.fab{
+  width:calc(var(--u) * 50);height:calc(var(--u) * 70);
+  border:0;border-radius:0;background:transparent;box-shadow:none;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:calc(var(--u) * 2);
+  cursor:pointer;color:var(--button-fg,var(--strong));
+  font-size:calc(var(--u) * 10);padding:0;
+  transition:transform .12s;
+}
+.fab .fi{
+  /* 图标（SVG）与文字；原来的字符图标是 font-size，改成图片后需要显式尺寸 */
+  width:calc(var(--u) * 22);height:calc(var(--u) * 22);
+  object-fit:contain;display:block;
+}
+.fab .ft{font-size:calc(var(--u) * 10);line-height:1;color:var(--strong);font-weight:600}
+.fab:active{transform:scale(.94)}
+.fab:disabled{opacity:.45;cursor:default}
+.funcbar .fab:nth-child(3){margin-top:calc(var(--u) * 20)}
+/* 停止/画面图标是 SVG，颜色已内嵌（暖橙系），不再用 color 改色 */
+
+/* ---------- 5d. 底部入口（官方 y=728 居中，50×54） ---------- */
+/* 底部弧形面板（官方底部是一块满宽上凸的浅米色圆台：
+     顶点 y≈669dp 宽 48dp -> y=717dp 撑满全宽 359dp -> 延伸到画布底）。
+     用 border-radius 画上凸弧：顶部两侧大圆角。 */
+.deck{
+  left:0;
+  width:100%;
+  bottom:0;
+  top:auto;
+  height:calc(var(--u) * 135);   /* 669 -> 804dp */
+  /* 材质 = 任务卡那份（半透明白玻璃 + 背景模糊），底下房间图会透出来；
+     原来是官方那条不透明米色渐变（#EFDCC6→#E4CFB9→#E0C9B2），改后这两块观感统一。
+     弧形轮廓（border-radius 的 50%/52dp）保持不变 —— 那是官方底栏的形。 */
+  background:var(--panel-bg);
+  backdrop-filter:var(--panel-blur);-webkit-backdrop-filter:var(--panel-blur);
+  border-radius:50% 50% 0 0 / calc(var(--u) * 52) calc(var(--u) * 52) 0 0;
+  box-shadow:var(--sh-1);
+  z-index:1;
+}
+.drawer{
+  /* 底部信息：坐在 .deck 弧形面板上，水平居中、贴近弧顶（官方图标在弧顶下方）。
+     deck 高 135dp（669~804），图标中心约在 700dp -> 距 deck 顶 31dp。
+
+     top 从 22u 一路收到 12u：**窄屏下 .drawer 的内容更高**（文字换行多），360px 视口
+     实测内容高 121px，而 .deck 只给 135u - 19u = 116px → 溢出 5px，总览页因此能往上
+     滑一点点、最底部露出一条细边。收到 12u 后可用 123px，够用且留 2px 余量。
+     （之前按 430px 视口调到 19u —— 那只是把我当时的测量环境调对了，真机是 360。）
+     原记录：
+     于是 .home 多出一点点可滚高度（用户实报"底栏最下面有一块很细很细的区域，
+     导致可以滚动一点点"）。收 3u 后留出余量；图标离弧顶近了不到 4px，看不出来。
+     注意别去改 .deck 的 135u —— 那是官方底栏的形。
+
+  **水平居中不用 transform**（同 .navtitle 那条坑）：父级 .deck 宽 100%，
+  左右同时给 0 + margin:auto 就能居中，文字也不会被推进合成层。
+  （.drawer 本身只装 img/div/span，没有文字直接子节点，但保持全站一致更省心。） */
+  left:0;right:0;
+  margin-left:auto;margin-right:auto;
+  top:calc(var(--u) * 12);
+  width:calc(var(--u) * 62);
+  display:flex;flex-direction:column;align-items:center;
+  gap:calc(var(--u) * 2);
+  background:transparent;box-shadow:none;
+  text-align:center;
+}
+.dico{
+  width:calc(var(--u) * 44);height:calc(var(--u) * 46);
+  object-fit:contain;flex:none;
+}
+.dcol{display:flex;flex-direction:column;align-items:center;gap:calc(var(--u) * 1)}
+.dtitle{
+  display:flex;align-items:center;justify-content:center;gap:calc(var(--u) * 3);
+  font-weight:680;font-size:calc(var(--u) * 14);color:var(--strong);white-space:nowrap;
+  /* 状态灯不参与排版（绝对定位到文字左侧）。
+     否则 flex 居中会把「绿点+文字」整组居中，文字被灯宽推偏约半个灯宽
+     （实测「打工中」偏右 5px，真机上看就是没对齐图标中心）。 */
+  position:relative;
+}
+.dtitle .dot{
+  position:absolute;left:calc(var(--u) * -12);
+  top:50%;transform:translateY(-50%);
+}
+.drow{display:contents}
+
+
+
+/* 剩余时间（"剩余 01:59:00"）。
+   历史：这里原本是 display:none —— 于是长任务期间用户只看得到「● 等待中」，
+   而"还要多久"正是这类挂机工具最核心的信息（信息一直在 DOM 里，是 CSS 把它关掉的）。
+   为什么不放回 .dtitle 标题行：.drawer 仅 62u 宽（390px 屏约 67px），标题行是
+   white-space:nowrap 的 flex，塞不下。改为独立一行，空间来自删掉的空 #runnerMsg
+   （它白占 16px）。高度预算：.deck 135u − top 12u = 123px 可用，实测内容 121px。 */
+.dhint{
+  font-size:calc(var(--u) * 11);
+  line-height:1.2;
+  color:var(--strong);
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+}
+.dsub{
+  font-size:calc(var(--u) * 9);color:var(--sub);
+  font-variant-numeric:tabular-nums;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;max-width:100%;
+}
+.dmeta{display:none}
+.dot{width:calc(var(--u) * 7);height:calc(var(--u) * 7);border-radius:50%;background:#9ca3af;flex:none}
+.dot.on{background:var(--ok)}
+.dot.off{background:#ef4444}
+.saveMsg{font-size:calc(var(--u) * 10);text-align:center;margin-top:calc(var(--u) * 2);min-height:0;color:var(--ok)}
+.saveMsg.err{color:#b45309}
+
+/* ---------- 6. 通用卡片与文字 ---------- */
+.card{
+  background:var(--card);border:1px solid var(--line);
+  border-radius:var(--r-xl);padding:12px 14px;
+}
+.card h2{
+  font-size:12px;color:var(--sub);font-weight:600;
+  margin:0 0 8px;letter-spacing:.03em;
+}
+.workline{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.workline .big{font-size:22px;font-weight:680;font-variant-numeric:tabular-nums;color:var(--strong)}
+.workline .hint{font-size:12px;color:var(--sub)}
+.subline{margin-top:6px;font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums}
+.subh{font-size:11px;color:var(--sub);margin:14px 0 4px;letter-spacing:.03em}
+.err{color:#b45309;font-size:12px}
+
+/* 数值瓦片（.grid / .tile）已随旧原生界面移除 —— 全仓零消费者，
+   连它那几档 @media 断点里对 .grid 的重复声明一起删掉了。
+   将来要恢复瓦片网格，直接写新的类名，别复活这两个（会和 .thumbs 的 grid 混淆）。 */
+
+/* 进度条（通用） */
+.bar{height:4px;background:var(--track);border-radius:2px;overflow:hidden;margin-top:7px}
+.bar>i{display:block;height:100%;background:var(--accent);width:0;border-radius:2px}
+/* 学习/打工胶囊的进度：**单段**（学习+打工合计已用 / 合计停止点）。
+   原先是"学习橙 + 打工蓝"两段叠加，用户要求只显示总小时数、不再区分两者；
+   现在跟另外三颗一样走图标外圈进度环（.cring），胶囊里不再有横条。
+   蓝色变体 static/qp-icons/official/cap_bar_fg_blue.png 保留作素材（现已无人引用）；
+   两个阶段类名（bar-split / swBarSchool / swBarWork）已删除，别再生造。 */
+
+/* ---------- 7. 任务队列 ---------- */
+.qcard{border-radius:var(--r-xl)}
+.qhead{
+  display:flex;align-items:center;
+  /* 左右内距 = 分组卡片内任务名的左缘（16u 面板内距 + 5u 卡片内距 + 7u 行内距 = 28u），
+     标题、分组标题、任务名三者一条竖线；与第一组之间留 7u。 */
+  padding:0 calc(var(--u) * 12);
+  min-height:calc(var(--u) * 18);
+  margin-bottom:calc(var(--u) * 7);
+}
+/* 面板标题：卡片级标题就该有卡片级的重量。
+   原来用小字 + .2em 字距 + 一条渐隐细线来"弱化"，结果字被拉散、线又像漏画的分隔符，
+   整行既不精致也没有信息层级（用户三次否掉）。现在只靠字号/字重/颜色分层：
+   标题用深棕 650，右侧只留待结算提示，不在文字后面接任何装饰线。 */
+.qtitle{
+  display:inline-flex;align-items:center;flex:none;
+  font-size:calc(var(--u) * 13);font-weight:650;
+  color:var(--strong);letter-spacing:.02em;white-space:nowrap;
+}
+/* 标题右侧的收尾队列提示（原为单独一行，现并到标题行） */
+.qpend{
+  margin-left:auto;
+  display:flex;align-items:center;
+  font-size:calc(var(--u) * 10);
+  color:var(--sub);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  max-width:62%;
+}
+.qpend .run{
+  display:inline-flex;align-items:center;gap:calc(var(--u) * 4);
+  padding:calc(var(--u) * 2) calc(var(--u) * 6.5);
+  border-radius:999px;
+  background:rgba(255,153,15,.13);
+  color:#8E5300;font-weight:650;font-size:calc(var(--u) * 9.5);
+}
+.qpend .run::before{
+  content:"";flex:none;
+  width:calc(var(--u) * 4.5);height:calc(var(--u) * 4.5);
+  border-radius:50%;background:var(--accent);
+  animation:qp-live 1.8s ease-in-out infinite;
+}
+@keyframes qp-live{
+  0%,100%{opacity:1}
+  50%{opacity:.35}
+}
+.qgrp{font-size:10.5px;color:var(--sub);letter-spacing:.06em;margin:10px 0 2px}
+/* 任务列表：任务多时**自己滚**，不再撑高 .scene（内层滚动区按既有约定用
+   overscroll-behavior:none 防 iOS 回弹）。min-height:0 是让它在 flex 列里
+   能收缩到内容高度以下 —— 不给的话滚动条永远出不来。 */
+/* 曾经给 .tasklist 加过 `overflow-y:auto` + `min-height:0`（想让它内部滚、不撑高
+   .scene），同样是多余的锁 —— 实测 360 宽下任务列表根本不超出，而真正把 .home
+   顶出底边的是 .drawer（见那条的注释）。别再靠锁容器来"修"滚动。 */
+/* 可拖拽的行必须**静态**声明 touch-action:none。
+   浏览器是在触摸**开始那一刻**读这个值的，而原来的
+   `#taskList.dragging-list{touch-action:none}` 要等 dnd-kit 在 onDragStart 加上 class
+   才生效 —— 那时已经晚了：`.home` / `.page-slot` 都是滚动容器，iOS 会先接管触摸、
+   发 pointercancel，dnd-kit 就收不到后续事件了（用户实报「任务顺序那里不能拖动了」）。
+   只给可拖的行加，不是整个 .tasklist —— 这样在普通行/空白处上下滑仍能滚页面。
+   （同类坑：背景面板点不开也是 pointer 被滚动判定吃掉，那次是在 JS 侧改的 onClick。） */
+.tasklist .mrow.sortable{touch-action:none}
+/* 配合 .scene 的高度上限：真的超出时由列表内部滚。
+   ⚠️ `overflow-y:auto` **必须与高度上限同时存在**才有意义 ——
+   列表由内容撑开、没有上限就没有可滚的余地（实测：只写 overflow 时 560px 屏仍重合；
+   只写 max-height 不留余量时列表又贴死在底栏上）。
+
+   滚动条要**贴着卡片右边框**（用户要求"别离边框那么远"）：它原本画在 .tasklist 的
+   右边缘，而 .tasklist 处在 .qpanel 的 16u 右内边距里 → 看着离边框有 16u 远。
+   用负 margin 把列表盒子向右边扩 16u 抵消掉，再用同量 padding 把内容推回原位 ——
+   滚动条贴到边框上，而文字位置一点没变。 */
+.tasklist{
+  overflow-y:auto;overscroll-behavior:none;min-height:0;
+  margin-right:calc(var(--u) * -16);
+  padding-right:calc(var(--u) * 16);
+  scrollbar-width:thin;
+  scrollbar-color:rgba(150,110,60,.3) transparent;
+}
+/* 细滚动条：全局那份是 7px 的 #cfd3db，配这个暖色玻璃面板太重太显眼 */
+.tasklist::-webkit-scrollbar{width:3px}
+.tasklist::-webkit-scrollbar-track{background:transparent}
+.tasklist::-webkit-scrollbar-thumb{background:rgba(150,110,60,.26);border-radius:999px}
+.tasklist::-webkit-scrollbar-thumb:hover{background:rgba(150,110,60,.42)}
+/* 任务行：不再画整行分隔线。分组是一张内嵌的浅色小卡片，行与行之间只用
+   一条两端缩进、几乎看不见的发丝线分隔；高亮行也不再画边框/左侧竖条。 */
+.tasklist .mrow{
+  position:relative;z-index:0;
+  display:flex;align-items:center;gap:calc(var(--u) * 7);
+  padding:calc(var(--u) * 6.5) calc(var(--u) * 7);
+  border-radius:calc(var(--u) * 10);
+}
+.trows .mrow + .mrow::after{
+  content:"";position:absolute;left:calc(var(--u) * 7);right:calc(var(--u) * 7);top:0;
+  height:1px;pointer-events:none;
+  background:linear-gradient(90deg,
+    rgba(120,85,30,0) 0%,rgba(120,85,30,.09) 14%,
+    rgba(120,85,30,.09) 86%,rgba(120,85,30,0) 100%);
+}
+.trows .mrow.run::after{display:none}
+/* 任务分组：一张轻量内嵌卡片（浅白玻璃 + 14u 圆角），标题在卡片顶部。
+   用"分组卡片"替代原来的横线/竖线分区——结构一眼可见，又不需要任何线条装饰。 */
+.tgroup{
+  padding:calc(var(--u) * 1) calc(var(--u) * 5) calc(var(--u) * 4);
+  border-radius:calc(var(--u) * 14);
+  background:linear-gradient(180deg,rgba(255,255,255,.30),rgba(255,255,255,.16));
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.24);
+}
+.tgroup + .tgroup{margin-top:calc(var(--u) * 9)}
+.tghd{
+  display:flex;align-items:center;gap:calc(var(--u) * 6);
+  padding:calc(var(--u) * 7) calc(var(--u) * 7) calc(var(--u) * 3);
+  font-size:calc(var(--u) * 9);font-weight:650;color:var(--sub);
+  letter-spacing:.09em;
+}
+.tghint{
+  margin-left:auto;font-weight:500;font-size:calc(var(--u) * 8.5);
+  opacity:.5;white-space:nowrap;letter-spacing:.04em;
+}
+/* 拖动中的任务行：抬高 + 阴影、跟手；拖拽期间列表禁掉滚动手势 */
+.mrow.dragging{position:relative;z-index:9;opacity:.94;border-radius:calc(var(--u)*10);
+               box-shadow:0 8px 22px rgba(0,0,0,.22)}
+#taskList.dragging-list{touch-action:none;-webkit-user-select:none;user-select:none}
+/* 开关命中区：**只纵向撑满行高**（视觉是 25×15u 的小开关）。
+   为什么不用 44×44：任务行距实测 24.5u（320 宽短屏）/ 26.5u（矮屏）/ 30.5u（基础），
+   44 会上下各压进相邻行一半 —— 在两行之间取点命中的是**下一行**的开关，
+   想点"这条"实际切了"下一条"（开关任务的场景里就是写错数据）。
+   为什么横向也不扩：开关右侧紧邻 `.mdet` 状态文字，扩出去点文字也会触发开关。
+   所以纵向撑满（行高 − 4u），横向保持原宽。高度由 --mcb-hit-h 跟着断点走，
+   三个断点里的取值 = 该断点行高 − 4u（26/22/20 对应行高 30.5/26.5/24.5），
+   中缝固定留 4u，中点稳稳落在"行"上而不是相邻开关。 */
+.tasklist .mcb::before{
+  content:'';position:absolute;left:0;right:0;top:50%;
+  transform:translateY(-50%);   /* 纯色块，不含文字 */
+  height:var(--mcb-hit-h,calc(var(--u) * 26));
+  background:transparent;
+}
+.mcb{
+  width:calc(var(--u) * 25);height:calc(var(--u) * 15);
+  box-sizing:border-box;border-radius:999px;
+  border:1px solid rgba(120,85,30,.16);
+  background:rgba(120,85,30,.09);
+  box-shadow:inset 0 1px 2px rgba(120,85,30,.07);
+  flex:none;cursor:pointer;position:relative;user-select:none;
+  transition:background .18s,border-color .18s,box-shadow .18s;
+  /* 不用再写 margin-left：行内已有 gap，之前 gap+margins 双份间距白吃 14u 宽度
+     （对象名"喵帕斯～"就差这 3u 被省略号截掉） */
+}
+.mcb::after{
+  content:"";position:absolute;left:calc(var(--u) * 1.5);top:50%;
+  width:calc(var(--u) * 11);height:calc(var(--u) * 11);border-radius:50%;
+  background:#FFFDF8;
+  box-shadow:0 1px 2px rgba(90,55,10,.26);
+  transform:translateY(-50%);
+  transition:transform .18s cubic-bezier(.2,.8,.3,1);
+}
+.mcb:active{filter:brightness(.97)}
+/* 选中态不再是"金方块 + 白勾"，而是一枚暖金小开关：轨道铺满渐变金、滑块走到右端。
+   语义上也更准确——这个控件是启用/禁用，不是勾选/多选。 */
+.mcb.on{
+  border-color:rgba(206,139,31,.34);
+  background:linear-gradient(180deg,#FFD88C,#F1AF3F);
+  box-shadow:0 1px 2px rgba(160,95,10,.12),inset 0 1px 0 rgba(255,255,255,.48);
+}
+.mcb.on::after{transform:translate(calc(var(--u) * 9),-50%)}
+/* 任务名：字号/字重跟着 u 走；禁用态只用"灰 + 常规字重"，**不再划删除线**
+   （line-through 压在毛玻璃上又脏又像报错，用户实报"排版和样式有点丑"）。 */
+.mname{flex:none;font-weight:600;font-size:calc(var(--u) * 12.5);line-height:1.4;color:var(--strong);white-space:nowrap}
+/* 行右侧一簇：对象名 + 状态文字，整体贴右（与勾选框之间留 gap）。
+   auto 边距放这里而不是 .mdet，是为了"有对象名"的行也能右对齐 */
+.mright{
+  margin-left:auto;display:flex;align-items:center;justify-content:flex-end;
+  gap:calc(var(--u) * 5);min-width:0;flex:1 1 0;overflow:hidden;
+}
+/* 任务名的"对象"小字（好友护理 → 喵帕斯～、雇佣好友 → 柠檬..）：
+   浅色、小一号、超长省略 */
+.msub{
+  font-size:calc(var(--u) * 10.5);color:var(--sub);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  min-width:0;flex:1 1 auto;
+}
+.mname.off{color:var(--sub);font-weight:400}
+/* 行右侧状态：做成小气泡。底色是半透明暖白玻璃，靠内高光让边缘"鼓"起来；
+   状态颜色只改字色，气泡本身保持轻，不回到"每条一个彩色胶囊"的老路。 */
+.mdet{
+  flex:0 1 auto;min-width:0;max-width:100%;overflow:hidden;
+  display:inline-flex;align-items:center;justify-content:center;
+  gap:calc(var(--u) * 4);
+  height:calc(var(--u) * 17);
+  /* 上内距 1u = 把文字光学下移 .5u：这行字的墨迹中心比 line-box 高半像素，
+     纯 flex 居中看着会"浮"一点，补半像素才是真的居中。 */
+  padding:calc(var(--u) * 1) calc(var(--u) * 7.5) 0;
+  border-radius:999px;
+  border:1px solid rgba(255,255,255,.44);
+  background:linear-gradient(180deg,rgba(255,252,246,.78),rgba(255,247,233,.44));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.78),0 1px 2px rgba(90,55,10,.07);
+  color:#7C603C;font-size:calc(var(--u) * 9);font-weight:500;
+  line-height:1;letter-spacing:.01em;
+  font-variant-numeric:tabular-nums;white-space:nowrap;
+}
+.mrow.has-place .mdet{max-width:55%}
+.mstatus{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mdet.run{
+  color:#8E5300;font-weight:650;
+  border-color:rgba(255,220,160,.54);
+  background:linear-gradient(180deg,rgba(255,215,140,.64),rgba(255,188,80,.32));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.62),0 1px 2px rgba(160,95,10,.10);
+}
+.mdet.run::before{
+  content:"";flex:none;
+  width:calc(var(--u) * 4.5);height:calc(var(--u) * 4.5);
+  border-radius:50%;background:var(--accent);
+  animation:qp-live 1.8s ease-in-out infinite;
+}
+/* 完成态是一颗绿色玻璃珠：勾用 SVG 画（字体的 ✓ 在 9px 下既歪又低，
+   怎么调 baseline 都差半像素，换成图形后可以做到几何居中）。 */
+.mdet.done{
+  flex:none;
+  width:calc(var(--u) * 17);height:calc(var(--u) * 17);
+  padding:0;border-radius:50%;
+  color:#6F8C49;
+  border-color:rgba(255,255,255,.42);
+  background:linear-gradient(180deg,rgba(158,184,116,.32),rgba(158,184,116,.14));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.66),0 1px 2px rgba(90,120,45,.08);
+}
+.mcheck{
+  width:calc(var(--u) * 9);height:calc(var(--u) * 9);
+  display:block;fill:none;stroke:currentColor;
+  stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;
+}
+.mdet.dead-t{
+  color:#967A5B;
+  border-color:rgba(255,255,255,.40);
+  background:linear-gradient(180deg,rgba(214,198,174,.34),rgba(214,198,174,.16));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.55);
+}
+.mdet.off-t{
+  color:#A28D70;
+  border-color:rgba(255,255,255,.34);
+  background:linear-gradient(180deg,rgba(214,198,174,.24),rgba(214,198,174,.10));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.46);
+}
+@media (prefers-reduced-motion:reduce){
+  .qpend .run::before,.mdet.run::before{animation:none}
+}
+/* 执行中/待结算行：只铺一层很淡的暖橙底（无边框、无左侧竖条），
+   任务名转成深金棕。整行是个安静的高亮，不再抢走列表的视觉重心。 */
+.mrow.run{
+  background:linear-gradient(90deg,rgba(255,153,15,.16),rgba(255,153,15,.035));
+}
+.mrow.run .mname{color:#8E5300;font-weight:650}
+/* 完成/结束行不再整行降透明度：opacity 会把名字、状态、开关一起压灰，
+   在毛玻璃上显得又脏又糊（实测截图整块发灰）。只把任务名降为次级色即可。 */
+.mrow.done .mname,.mrow.dead .mname{color:var(--sub);font-weight:500}
+.tasklist .row{
+  display:flex;justify-content:space-between;align-items:center;
+  padding:8px 0;border-top:1px dashed var(--line);font-size:14px;
+}
+.tasklist .row:first-child{border-top:0}
+.tasklist .t{display:flex;gap:8px;align-items:center}
+.tasklist .nx{font-size:12px;color:var(--sub);font-variant-numeric:tabular-nums}
+.tasklist .qgrp+.row{border-top:0}
+.tasklist .row.run .t>span:first-child{font-weight:650;color:var(--accent)}
+.chip{
+  font-size:11px;padding:2px 8px;border-radius:999px;
+  background:rgba(255,255,255,.6);color:var(--sub);flex:none;
+}
+.chip.ready{background:rgba(100,201,0,.18);color:#3F7A00}
+.chip.wait{background:rgba(255,153,15,.2);color:#9A5B00}
+/* 橙底白字只有 2.14:1（低于 AA 4.5:1）；深棕字 5.42:1。
+   同类问题一并处理：.logctl button.on / .minibtn.on / .savebtn。 */
+.chip.run{background:var(--accent);color:#5A2D00;font-weight:600}
+.chip.off{background:rgba(0,0,0,.06);color:#a89478}
+.chip.done{background:rgba(0,0,0,.05);color:#8A7A62}
+
+/* ---------- 8. 实时画面页 ---------- */
+.shotpage{display:flex;flex-direction:column;gap:10px}
+/* 实时直播卡（scrcpy-server + ffmpeg HLS）：iOS 原生 HLS / 桌面 MSE */
+/* 直播卡按手机竖屏比例占位：未开播的占位框 = 开播后的画面区尺寸，避免"先横条后撑满"的跳变。
+   宽度取「占满可用宽」与「按可视高度换算」的较小值（同一加设备 GUI 的 _fit_screen_card 思路），
+   所以矮屏/横屏也不会顶出视口。设备比例与 9:20 略有差异时由 JS 用 status 的尺寸校正（见 liveStart）。 */
+.shotpage .livecard{--live-ar-w:9;--live-ar-h:20;position:relative;display:flex;align-items:center;justify-content:center;background:#000;overflow:hidden;align-self:center;aspect-ratio:var(--live-ar-w)/var(--live-ar-h);width:min(100%,calc((100vh - 210px) * var(--live-ar-w) / var(--live-ar-h)));width:min(100%,calc((100dvh - 210px) * var(--live-ar-w) / var(--live-ar-h)))}
+.shotpage #liveVideo{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;display:block;touch-action:manipulation}
+.shotpage .livehint{position:absolute;left:12px;right:12px;bottom:10px;color:#cbd5e1;font-size:12px;line-height:1.5;text-align:center;pointer-events:none}
+/* 点击接收层（盖在 video 上）：注入结果一律给反馈，
+   否则"点了没反应"分不清是没接管、没开播、还是被服务端拒绝。
+   （旧版的 .livetoast 已删除：现场反馈统一走全局 ToastHost。） */
+.shotpage .livetap{position:absolute;inset:0;z-index:1;cursor:crosshair}
+.shotpage #btnTakeover.on{background:#16a34a;color:#fff;border-color:#16a34a}
+.shotpage #liveMeta{font-size:12px;color:#64748b;align-self:center}
+.scenecard{position:relative;display:block;border-radius:var(--r-xl);overflow:hidden}
+.shotpage .scenecard{background:#0e0f12;box-shadow:var(--sh-2)}
+.shotpage-ctl{display:flex;gap:8px;flex:none;justify-content:center}
+.shotpage-ctl .savebtn{text-decoration:none;display:inline-block;text-align:center}
+/* 静态截图卡相关样式（#shotLink / #phoneShot / .shotmeta / .duoshot / .shoterr / 加载提示）
+   已随该区域一并移除 —— 本页只剩实时直播 */
+
+/* ---------- 9. 表单与控件（照 QQ 宠物设置页：浅灰底 + 白卡分组） ---------- */
+/* 分组容器 = 一张白色圆角卡片；组标题（.fsect）在卡片【外】上方 */
+.form .fgrp{margin:calc(var(--u) * 14) 0 0}
+.form .fgrp:first-child{margin-top:calc(var(--u) * 8)}
+/* 卡片外的小标题（QQ 宠物设置页风格：灰色小字，在卡片上方） */
+.form .fsect{
+  font-size:calc(var(--u) * 11.5);
+  color:#8A8A8E;
+  padding:0 calc(var(--u) * 16) calc(var(--u) * 6);
+  user-select:none;
+}
+.form .fsect::before{content:none}
+/* 白色圆角卡片 */
+.form .fsec{
+  background:#fff;
+  border-radius:calc(var(--u) * 12);
+  margin:0 calc(var(--u) * 12);
+  overflow:hidden;
+  box-shadow:0 1px 2px rgba(0,0,0,.04);
+}
+.form .frow{
+  display:flex;justify-content:space-between;align-items:center;
+  gap:calc(var(--u) * 10);
+  min-height:calc(var(--u) * 50);
+  padding:calc(var(--u) * 10) calc(var(--u) * 16);
+  border-top:1px solid #F0F0F2;
+  font-size:calc(var(--u) * 14);
+}
+.form .frow:first-child{border-top:0}
+.form .k{color:#1C1C1E;font-size:calc(var(--u) * 14);flex:none}
+.form .u{color:#8A8A8E;font-size:calc(var(--u) * 12);margin-left:calc(var(--u) * 3)}
+/* 卡片内的迷你说明表（2 列：条件 → 结果），用于「合计停止点」这种"到几小时会怎样"
+   的机制说明。比整段灰字好扫，一行一件事（用户要求：别写「当前设置/收益档/说明」
+   那种长段落）。行本身仍是 .frow（display:block 撑满整行），表内不吃 .frow 的
+   space-between，所以 colgroup 不用管宽度，第一列 nowrap 即可。 */
+.form .mintbl{
+  width:100%;border-collapse:collapse;
+  font-size:calc(var(--u) * 12);color:var(--sub);
+}
+.form .mintbl th{
+  font-weight:500;text-align:left;color:var(--sub);
+  padding:0 calc(var(--u) * 4) calc(var(--u) * 6);
+}
+.form .mintbl th:first-child{white-space:nowrap;width:1%}
+.form .mintbl td{
+  padding:calc(var(--u) * 6) calc(var(--u) * 4);
+  border-top:1px solid #F0F0F2;vertical-align:top;
+}
+.form .mintbl td:first-child{white-space:nowrap;color:#1C1C1E}
+/* 凭据框（密码/文本，样式写在 JSX 内联里，没有 font-size 声明）——
+   浏览器对 input 的**默认**字号是 13.333px，iOS 聚焦时会因此放大视口。
+   内联样式不含 font-size，所以这里一条选择器就能定住，不用改 TSX。 */
+.form input[type=password]{
+  font-size:max(16px, calc(var(--u) * 14));
+}
+.form select,.form input[type=number],.form input[type=text]{
+  border:0;background:transparent;color:#8A8A8E;
+  /* **不能小于 16px**：iOS Safari 在聚焦字号 <16px 的输入框时会自动放大整个视口，
+     且不会自动缩回来（页面被卡在半放大状态）。原来写 14u=14px —— 每个用户都会踩。
+     viewport 里没写 user-scalable=no（那是可访问性反模式，也不被 iOS 尊重），
+     所以唯一的解法就是把控件字号抬到 16px。视觉上比标签（14px）略大，可接受。 */
+  font-size:max(16px, calc(var(--u) * 14));text-align:right;
+  padding:calc(var(--u) * 4) 0;max-width:58%;
+}
+.form input[type=number]{width:calc(var(--u) * 70)}
+.form input[type=text]{width:calc(var(--u) * 140)}
+/* 依赖字段没开时置灰（FieldDef.enabledWhen）：如"等他空闲时"依赖"等TA空闲" */
+.form select:disabled,.form input:disabled{opacity:.42}
+.form .two{display:flex;gap:calc(var(--u) * 6)}
+.form .two input{width:calc(var(--u) * 56)}
+/* 行内右侧控件组：状态文字在左、按钮靠右（与开关行的右对齐一致）。
+   不加 .ctrl 时按钮会被 frow 的 space-between 摊到中间（通知页"测试"行实测）。
+   两个对齐相关的属性都是必需的，少一个就不齐（真机实测过）：
+   - margin-left:auto → 让**整组**被顶到行右端（否则紧贴标签停住）；
+   - justify-content:flex-end → 让**组内内容**贴右。input 的显式 width(140u) 与
+     max-width:58% 叠加后，.ctrl 会比 input 本身宽几十像素，靠左放就会在右侧留白，
+     看起来"输入框没右对齐"（用户真机截图实报 "优先雇佣"）。 */
+.form .ctrl{display:flex;align-items:center;justify-content:flex-end;gap:calc(var(--u) * 8);min-width:0;margin-left:auto}
+.form .ctrl #notifyTestMsg{
+  color:var(--sub);font-size:calc(var(--u) * 12);
+  text-align:right;overflow-wrap:anywhere;
+}
+/* 说明条目：标签左、正文右，两列对齐（原来是整段灰字墙，三段糊在一起） */
+.form .noterow{
+  display:flex;gap:calc(var(--u) * 12);
+  padding:calc(var(--u) * 10) calc(var(--u) * 16);
+  border-top:1px solid #F0F0F2;
+}
+.form .noterow:first-child{border-top:0}
+.form .noterow .nt{
+  color:#1C1C1E;font-size:calc(var(--u) * 13);font-weight:500;
+  flex:none;width:calc(var(--u) * 62);
+}
+.form .noterow .nb{
+  color:var(--sub);font-size:calc(var(--u) * 12.5);line-height:1.65;
+  flex:1;min-width:0;
+}
+.form .noterow .nb b{color:#1C1C1E;font-weight:600}
+
+/* 开关 */
+.sw{
+  position:relative;width:46px;height:26px;border-radius:13px;
+  background:#d9dce3;border:none;transition:.2s;flex:none;cursor:pointer;
+}
+.sw.on{background:var(--accent)}
+.sw::after{
+  content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;
+  border-radius:50%;background:#fff;transition:.2s;box-shadow:0 1px 3px rgba(0,0,0,.25);
+}
+.sw.on::after{left:23px}
+
+/* 按钮 */
+.savebtn{
+  width:100%;margin-top:12px;border:none;border-radius:var(--r-md);
+  /* 橙底 + 白字 = 2.14:1，不达标；深棕字 = 5.42:1（见 docs/review/02 附录） */
+  background:var(--accent);color:#5A2D00;font-size:15px;font-weight:600;
+  padding:11px;letter-spacing:.02em;
+}
+.savebtn:disabled{opacity:.55}
+.savebtn.ghost{background:transparent;color:var(--accent);border:1.5px solid var(--accent)}
+.btnrow2{display:flex;gap:8px;margin-top:10px}
+.btnrow2 .savebtn{margin-top:0}
+.minibtn{
+  border:1px solid var(--line);background:#FFFDF8;border-radius:var(--r-sm);
+  padding:2px 8px;font-size:11px;color:var(--sub);
+}
+/* 选中态：橙底白字只有 2.14:1，与 .logctl button.on 同一个问题，一并改深棕字 */
+.minibtn.on{background:var(--accent);border-color:var(--accent);color:#5A2D00}
+.saveMsg{font-size:12px;text-align:center;margin-top:6px;min-height:16px;color:var(--ok)}
+.saveMsg.err{color:#b45309}
+
+/* 运行信息（只读） */
+.cfg .row{
+  display:flex;justify-content:space-between;gap:calc(var(--u) * 10);
+  /* 左右内距与 .form .frow 一致（16dp）：.form .fsec 卡片本身没有 padding，
+     靠行自带内距撑开。原来写 padding:7px 0 时内容贴到卡片边缘（实测踩坑）。 */
+  padding:calc(var(--u) * 9) calc(var(--u) * 16);
+  border-top:1px solid #F0F0F2;font-size:calc(var(--u) * 14);
+}
+.cfg .row:first-child{border-top:0}
+.cfg .k{color:#1C1C1E;flex:none}
+.cfg .v{text-align:right;color:#8A8A8E;word-break:break-word}
+
+/* ---------- 10. 日志 ---------- */
+.logctl{display:flex;gap:calc(var(--u) * 8);align-items:center;flex-wrap:wrap}
+
+
+/* 工具栏控件：浅灰底、圆角，聚焦描边（与设置页控件观感一致） */
+.logctl input{
+  flex:1;min-width:calc(var(--u) * 110);
+  border:1px solid #E8E8EC;border-radius:calc(var(--u) * 9);
+  padding:calc(var(--u) * 7) calc(var(--u) * 11);
+  /* ≥16px：iOS 聚焦 <16px 输入框会放大视口（见 .form 控件那条） */
+  font-size:max(16px, calc(var(--u) * 13));background:#F7F7F9;color:#1C1C1E;
+  -webkit-appearance:none;
+}
+.logctl input:focus{outline:none;border-color:var(--accent);background:#fff}
+.logctl button{
+  border:1px solid #E8E8EC;background:#fff;border-radius:calc(var(--u) * 9);
+  padding:calc(var(--u) * 7) calc(var(--u) * 13);
+  font-size:calc(var(--u) * 12.5);color:#4A4A4F;cursor:pointer;
+}
+.logctl button:active{background:#F0F0F3}
+/* 选中态：原为橙底 #FF990F + 白字，对比度仅 2.14:1（严重不达标，截图里一眼可见）。
+   改深棕字后 5.42:1。若想保留白字观感，备选是底改 #B45309（白字 5.02:1），
+   但那会引入第二个橙色，故取前者。 */
+.logctl button.on{background:var(--accent);border-color:var(--accent);color:#5A2D00}
+/* 日志元信息（当天日志文件名 + 当前行数）：放在「输出」白卡内、日志框下方。
+   **不要挂回顶栏 .navmeta** —— .navtitle 是 position:absolute;left:50% 绝对居中，
+   .navmeta 是 margin-left:auto 贴右，390px 下两者必然重叠（实测标题压住 meta 开头，
+   糊成「实时日志2026-09-20.log · 250 行」）。日志框自带 --u*14 左右内距，
+   这里用同样的内距让注脚与日志文字左右对齐；字号走 --u 随宽度缩放。
+   注：截图验证须走 iframe 承载（headless Chrome 最小视口 500px，
+   直接 --window-size=390 是按 500px 排版后裁右侧，见
+   qqpet_assets/web/INTEGRATION.md 5.1）。 */
+.logfoot{
+  padding:0 calc(var(--u) * 14);
+  text-align:right;
+  font-size:calc(var(--u) * 11.5);color:#8A8A8E;
+  font-variant-numeric:tabular-nums;
+}
+.logfoot:empty{display:none}
+pre#logbox{
+  /* 白底深字（用户要求）—— 对比度约 15:1；等宽字体便于对齐时间戳 */
+  /* 高度按可视区减去页头等固定占用；同样要扣掉顶部安全区（body 的 padding-top
+     已经吃掉一块），否则日志框底部会伸到折叠线以下。顺序 vh 在前、dvh 在后。 */
+  /* 366 = 320（页头等固定占用，历史调好的值）+ 46（常驻切换条）。
+     原来另有 `#logIndex pre#logbox{-366px}` 一条，但那个 id 不存在 → 从未生效。 */
+  height:calc(100vh - 366px - env(safe-area-inset-top, 0px));
+  height:calc(100dvh - 366px - env(safe-area-inset-top, 0px));
+  min-height:calc(var(--u) * 220);
+  overflow:auto;background:transparent;color:#1C1C1E;
+  font:calc(var(--u) * 12.5)/1.75 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  padding:calc(var(--u) * 12) calc(var(--u) * 14);
+  white-space:pre-wrap;word-break:break-all;margin:0;
+  /* 内层滚动区同样不回弹（原为 contain —— contain 只是不往父级传递，自身照弹） */
+  overscroll-behavior:none;
+}
+/* 日志页顶部多了切换条（10u 上边距 + 按钮 ≈ 46px）：日志框高度要把它扣掉，
+   否则最下面「异常截图」那张卡被挤到折叠线以下、标题只露半行（实测截图可见）。
+   320px 是切换条之前调好的固定占用，这里 -366px = 320 + 46。
+   ⚠️ 原来挂在 `#logIndex pre#logbox` 上，但 **`#logIndex` 这个 id 全仓没有消费者**
+   （旧原生界面的遗留）→ 那条从语法到上线从未生效，日志框一直按 -320px 算，
+   于是最下面的「异常截图」卡被挤到折叠线以下。**切换条现在两个子页都常驻**
+   （LogPage 的 #logSubtabs 无条件渲染），所以那个 46px 要一直扣 → 直接写进基规则。 */
+/* 异常截图缩略图 */
+.thumbs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.thumbs a{display:block;border:1px solid var(--line);border-radius:var(--r-sm);overflow:hidden;position:relative}
+.thumbs img{width:100%;display:block}
+/* 缩略图底部的时间戳条。⚠️ 类名 `.cap` 与顶部**数据胶囊**同名（历史遗留），
+   而那条 `.cap` 是 flex + 零 padding + height:23u —— 只覆盖一半会残留 flex 对齐，
+   所以这里必须显式改回 block 并清掉 .cap::before 那个胶囊体伪元素。 */
+.thumbs .cap{
+  display:block;
+  position:absolute;left:0;right:0;bottom:0;height:auto;
+  background:rgba(33,29,24,.72);color:#fff;font-size:11px;
+  padding:2px 6px;text-align:center;
+}
+.thumbs .cap::before{content:none}
+
+/* ---------- 10.1 日志页·收益记录子页 ---------- */
+/* 切换条（实时日志 / 收益记录）：复用 .logctl 的控件观感，常驻在两个子页上方。
+   **左右必须跟卡片一样内缩 12u**：内页 section 自身水平 padding 是 0，全靠
+   `.pgsec-c{margin:0 12u}` 撑出内缩，裸放会让切换条贴到屏幕边缘、跟下面所有
+   卡片错开一整条 12u（实测截图一眼就看出来）。上方留 10u（同 `.pgsec:first-of-type`），
+   否则紧贴导航栏底边。 */
+#logSubtabs{margin:calc(var(--u) * 10) calc(var(--u) * 12) 0}
+/* 统计范围：选择器在左、口径说明贴右同一行（不再写第二遍"统计范围"） */
+.rwscope{width:100%;flex-wrap:nowrap}
+.rwscope #rwDateRow{flex:none;display:flex;align-items:center;gap:calc(var(--u) * 6)}
+.rwscope #rwDateRow select{
+  border:1px solid #E8E8EC;border-radius:calc(var(--u) * 9);
+  padding:calc(var(--u) * 6) calc(var(--u) * 10);
+  font-size:calc(var(--u) * 13);background:#F7F7F9;color:#1C1C1E;
+  /* **不要 appearance:none** —— 去掉原生下拉箭头后它看着就是个普通输入框，
+     看不出能点（冒险页的选择器保留原生外观，这里保持一致） */
+}
+/* meta 单行省略：范围选"全部"时文案会变长，宁可省字也不折行把卡片撑高 */
+.rwscope #rwMeta{margin-left:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+
+/* 汇总块：两行大字（学习 / 打工）+ 一行疲惫提示 */
+.rwsum{font-variant-numeric:tabular-nums}
+.rwsum .rwline{
+  display:flex;align-items:baseline;gap:calc(var(--u) * 8);
+  padding:calc(var(--u) * 7) 0;border-top:1px dashed var(--line);
+}
+.rwsum .rwline:first-child{border-top:0}
+/* 首/末行去掉自身内距：上下留白就都等于卡片 padding（12u），视觉对称；
+   行间距仍是 7u + 7u（虚线两侧） */
+.rwsum .rwline:first-child{padding-top:0}
+.rwsum .rwline:last-child{padding-bottom:0}
+.rwsum .rwico{width:calc(var(--u) * 18);height:calc(var(--u) * 18);flex:none;align-self:center}
+/* 没图标的那行（疲惫提示）用同宽占位，标签列才跟上面两行对齐 —— 少了它整行往左错 18u+8u */
+.rwsum .rwphs{width:calc(var(--u) * 18);flex:none}
+.rwsum .rwk{color:var(--sub);font-size:calc(var(--u) * 12);flex:none;width:calc(var(--u) * 52)}
+.rwsum .rwv{font-weight:650;font-size:calc(var(--u) * 14.5);color:var(--text);white-space:nowrap}
+.rwsum .rwd{
+  color:var(--sub);font-size:calc(var(--u) * 11.5);margin-left:auto;text-align:right;
+  /* 右侧明细单行省略：宁可省字也别折行把三行汇总撑成五行 */
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;
+}
+.rwsum .rwv .gold{color:var(--gold)}
+.rwsum .rwv .accent{color:var(--accent)}
+.rwsum .rwv .tired{color:#C0392B;font-weight:600}
+/* 按次记录：复用冒险页 .advlist/.arow 的观感，左侧放类型图标 */
+#rwList .arow{gap:calc(var(--u) * 6)}
+#rwList .ai{width:calc(var(--u) * 96);display:flex;align-items:center;gap:calc(var(--u) * 5)}
+#rwList .ai img{width:calc(var(--u) * 15);height:calc(var(--u) * 15);flex:none}
+#rwList .ai .rk{color:var(--text);font-weight:600}
+#rwList .ag{text-align:left}
+#rwList .tired{color:#C0392B}
+#rwList .empty{padding:calc(var(--u) * 14);text-align:center;color:var(--sub);font-size:calc(var(--u) * 12.5)}
+
+/* ---------- 11. 冒险页 ---------- */
+.advchart{
+  /* ⚠️ SVG 的 viewBox 是 340×84，`width:100%` + `height:auto` 会按比例**等比放大**：
+     版心 430 时高 106（正常），但内页一旦变宽（宽屏/横屏）它就跟着涨 ——
+     实测 1440×900 时 1388×342.9，整张图占了 2/5 屏高，波形与刻度全糊。
+     所以给高度上限：版心内仍按比例（min 取小者），超宽时封顶 96u。 */
+  width:100%;height:auto;max-height:calc(var(--u) * 96);display:block;margin:6px 0 0;
+  border:1px solid var(--line);border-radius:var(--r-sm);
+  background:#FFFDF8;cursor:crosshair;touch-action:pan-y;
+}
+.advcap{font-size:11px;color:var(--sub);margin:8px 0 0;letter-spacing:.03em}
+.advtip{
+  font-size:12.5px;color:var(--text);background:#FFFDF8;
+  border:1px solid var(--line);border-radius:var(--r-sm);
+  padding:7px 10px;margin-top:8px;font-variant-numeric:tabular-nums;min-height:18px;
+}
+.advchips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.advlist{
+  /* vh 在前、dvh 在后（全项目同一约定）：PWA 全屏时 dvh 才是真正的可视高，
+     只写 vh 的话浏览器 UI 收起/展开时列表高度会跳（旧版踩过，见 .home 的注释）。 */
+  max-height:44vh;
+  max-height:44dvh;
+  overflow:auto;margin-top:6px;
+  border:1px solid var(--line);border-radius:var(--r-sm);
+  background:#FFFDF8;overscroll-behavior:none;
+}
+.advlist .arow{
+  display:flex;justify-content:space-between;align-items:baseline;gap:8px;
+  padding:7px 10px;border-top:1px dashed var(--line);font-size:13px;
+  font-variant-numeric:tabular-nums;
+}
+.advlist .arow:first-child{border-top:0}
+.advlist .ai{
+  /* **宽度只在这里定义一处**（原先基规则写 126px、@media(max-width:360px) 里又写 112px，
+     注释自己都写着"改基规则的宽度没用，这里是另一份" —— git 历史为它误修过两次）。
+     现在用变量表达两档，窄屏那段已删除：
+       ≤360px → 112px（`#276 09-29 00:00` 实测文本宽 105px @12px 字号，96 装不下会被
+                 省略号截断；窄屏下输入框 max-width:52% 会挤压，日期列不能给更宽）
+       否则   → 126px（.pgsec-c 是 12u margin + 14u padding，内容距屏幕边 26u，
+                 比旧版 .card 窄 24px，112px 也装不下 + 余量不够）
+     改宽度只改这两个变量。 */
+  color:var(--sub);font-size:12px;flex:none;width:var(--adv-date-w);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.advlist .ag{
+  color:var(--sub);font-size:11.5px;flex:1;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;
+}
+.advlist .av{font-weight:650;flex:none;min-width:44px;text-align:right}
+.advlist .pos{color:var(--gold)}
+.advlist .neg{color:#C0392B}
+.advlist .zero{color:#a89478}
+
+/* ---------- 12. 职业页 ---------- */
+.planbars .pb{margin-top:10px}
+.planbars .pb .t{
+  display:flex;justify-content:space-between;font-size:12px;
+  color:var(--sub);margin-bottom:3px;font-variant-numeric:tabular-nums;
+}
+.planbars .bar{margin-top:0}
+.plansteps .st{
+  display:flex;justify-content:space-between;gap:8px;padding:7px 0;
+  border-top:1px dashed var(--line);font-size:13px;align-items:baseline;
+}
+.plansteps .st:first-child{border-top:0}
+.plansteps .dot2{flex:none;font-size:12px}
+.plansteps .tx{flex:1;min-width:0}
+.plansteps .pr{color:var(--sub);font-size:11.5px;flex:none;font-variant-numeric:tabular-nums}
+.plansteps .st.done .tx{color:var(--sub)}
+.plansteps .st.done .pr{color:#a89478}
+.plansteps .st.cur{background:rgba(255,153,15,.12);border-radius:var(--r-sm);padding-left:6px;padding-right:6px}
+.plannote{font-size:11px;color:var(--sub);margin-top:6px;line-height:1.5}
+.watchbox .wrow{
+  display:flex;justify-content:space-between;gap:8px;font-size:12.5px;
+  padding:6px 0;border-top:1px dashed var(--line);align-items:baseline;
+}
+.watchbox .wrow:first-child{border-top:0}
+.watchbox .wstate{font-size:12px;color:var(--sub);padding:2px 0 4px}
+.watchbox .wbadge{color:var(--ok);font-weight:600}
+.planlines{display:grid;grid-template-columns:1fr 1fr;gap:6px 8px}
+.planlines .ln{
+  display:flex;justify-content:space-between;align-items:center;
+  font-size:12.5px;padding:5px 8px;border:1px solid var(--line);border-radius:var(--r-sm);
+}
+.planlines .chipx{
+  font-size:10.5px;padding:1px 6px;border-radius:999px;
+  background:rgba(0,0,0,.06);color:#a89478;margin-left:4px;
+}
+.planlines .chipx.ok{background:rgba(100,201,0,.18);color:#3F7A00}
+.plinedit{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.plinedit label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--sub)}
+.plinedit input{
+  border:1px solid var(--line);border-radius:var(--r-sm);padding:6px;
+  /* ≥16px：iOS 聚焦 <16px 输入框会放大视口（见 .form 控件那条） */
+  font-size:16px;text-align:center;background:#FFFDF8;color:var(--text);width:100%;
+}
+.planeditrow{
+  grid-column:span 3;display:flex;gap:10px;align-items:center;
+  flex-wrap:wrap;font-size:12.5px;margin-top:2px;
+}
+
+/* ---------- 13. 页脚 ---------- */
+
+/* ---------- 14. 响应式 ---------- */
+/* 小屏（≤360px）：进一步收紧 */
+@media(max-width:360px){
+  .workline .big{font-size:20px}
+  /* 顶部三块间距一起收紧（仍保持三处等距）。
+     不要再写成 .caps{gap:6px} —— 那只改胶囊两行的间距，
+     资料卡→胶囊、胶囊→面板仍是 12，三处又不相等了。 */
+  :root{--gap-top:10}
+  .cap{padding:0 8px}
+  /* 日期列宽收窄（原因见 .advlist .ai 处）。**改为覆写变量，而不是再写一份
+     .advlist .ai{width:...}** —— 后者就是历史上"改基规则没用"那个坑的成因。 */
+  :root{--adv-date-w:112px}
+  .form select,.form input[type=number],.form input[type=text]{max-width:52%}
+  .form input[type=text]{width:126px}
+  /* V1（`?ui=v1` 绝对坐标版）的右列 x 写死 298u、功能栏 294u：
+     320 宽下右缘到 340/344，被 .home 的 overflow:hidden 裁掉一半（实测 rbtn
+     右缘 340 > 320）。V2 走 grid 不受影响。:nth-child(n) 是为了凑够
+     基规则 `.col-r .rbtn:nth-child(N)` 的 (0,3,0) 特异性。 */
+  .col-r .rbtn:nth-child(n){left:auto;right:calc(var(--u) * 18)}
+  .funcbar{left:auto;right:calc(var(--u) * 14)}
+}
+/* ---------- 短屏适配：任务列表与底栏重合 ----------
+   ⚠️ **判据必须是「视口绝对高度」，不是宽高比**（2026-10-20 逐档实测改）。
+   注释里原来的模型是 `u = 屏宽/360`（旧缩放时代），但 lib/stage.ts 的 computeUnit
+   现在**恒返回 1**，整个舞台是固定像素的（约 360×700），所以"放不放得下"只取决于
+   视口高度。两条 `min-aspect-ratio:360/700` / `360/620` 因此判反了：
+
+       390×844 0.46 ✗   430×932 0.46 ✗   ← 竖屏手机该收紧却不收紧
+       320×568 0.56 ✓                     ← 该收紧，命中
+       768×1024 0.75 ✓  1440×900 1.60 ✓  ← 平板/桌面**误命中**：--gap-top 被从 12
+                                            压到 6、V1 的「画面」按钮被藏掉
+                                            （overview-v2.css 曾为此打 !important 补丁）
+
+   改成 max-height 后：320×568 / 360×640 / 844×390 命中；390×844 起的竖屏、
+   平板、桌面都不命中 —— 与"舞台真的放不下才收紧"一致。
+   第一档**收紧纵向间距**，让内容真的变矮（不是锁高度藏起来）。 */
+@media (max-height:700px){
+  :root{--gap-top:8}   /* 顶部三处间隙一起收（这个变量一改，资料卡→胶囊→面板同步） */
+  .qpanel{padding:calc(var(--u) * 10) calc(var(--u) * 16) calc(var(--u) * 8)}
+  .tasklist .mrow{padding:calc(var(--u) * 4.5) calc(var(--u) * 7)}
+  .tgroup{padding:0 calc(var(--u) * 5) calc(var(--u) * 3)}
+  :root{--mcb-hit-h:calc(var(--u) * 22)}   /* 行高 26.5u → 热区 22，中缝 4u */
+  .tghd{padding:calc(var(--u) * 5) calc(var(--u) * 7) calc(var(--u) * 2)}
+}
+/* 更极端（屏高 ≤620）：再收一档 + 隐藏功能栏的「画面」按钮。
+   功能栏两段竖排 = 140 + 20 + 70 = 230u，从 top 238.8u 起算 → 底端 468.8u；
+   .deck 顶 = 屏高 − 135。屏高 < 604 就开始压住，取 620 留余量。
+   隐藏后功能栏只剩「启动/停止」一组（140u），底端 378.8u —— 320×568 也放得下。
+   画面功能不受影响：右列第三个圆钮（手机图标）就是进画面的入口。 */
+@media (max-height:620px){
+  :root{--gap-top:6}
+  .tasklist .mrow{padding:calc(var(--u) * 3.5) calc(var(--u) * 7)}
+  :root{--mcb-hit-h:calc(var(--u) * 20)}   /* 行高 24.5u → 热区 20，中缝 4u */
+  /* 320×568 实测 .tasklist 还差 4px 才不内部滚：标题行下缝与两组间距各收一点 */
+  .qhead{margin-bottom:calc(var(--u) * 5)}
+  .tgroup + .tgroup{margin-top:calc(var(--u) * 6)}
+  /* .scene 的高度上限与 .tasklist 的内部滚已在基础规则里（含 16u 缝），这里不再重复 */
+  .funcbar .fb-group:nth-child(2){display:none}
+}
+/* 视口窄于版心时，限宽规则会退化成"满宽 + 一圈阴影边框" —— 手机上是多余的边。
+   ⚠️ 这条**必须写在内页基础规则之后**（现在挪到了文件末尾靠后的位置）。
+   原本它写在 1786 行、而内页基础规则在 1940 行，特异性相同、后写的胜出，
+   于是这条被整条压掉 —— 手机上内页一直带着那圈 1px 描边 + 40px 投影，
+   长页面滚过第一屏时那道投影会横在内容中间（用户 2026-10-23 截图实报
+   「背景有截断」的一半原因就是它）。见文件末尾的同名规则。 */
+/* 缩略图按可用宽度自动增列，不再靠 640/920 两档写死列数
+   （那两档原来是三条逐字重复的规则，且 .grid 早已无消费者）。 */
+.thumbs{grid-template-columns:repeat(auto-fill,minmax(calc(var(--u) * 88),1fr))}
+
+/* ---------- 桌面窗口（Tauri 初始 inner size 520×900）----------
+   The app is not a 360px phone when it runs in a resizable desktop window.
+   Keep the phone rules as-is, but at desktop widths give the content a real
+   desktop column instead of showing a 207px content block inside a wide
+   translucent panel. The task card itself stays content-sized.
+
+   The threshold is width-only. There is deliberately no upper bound: once the
+   window is desktop-sized, dragging past 900px must not shrink the column
+   back to the 430px phone width. Height is handled separately below. */
+@media (min-width:480px) {
+  :root{--page-max:var(--desktop-page-max)}
+}
+
+/* Short desktop windows: reduce the fixed bottom deck and the drawer's type,
+   so the running status stays inside the window instead of being clipped by
+   the decorative arc. This deliberately keys on height, not width. */
+@media (min-width:480px) and (max-height:800px) {
+  .v2-home .v2-bottom .deck{
+    height:calc(var(--u) * 118);
+    border-radius:50% 50% 0 0 / calc(var(--u) * 38) calc(var(--u) * 38) 0 0;
+  }
+  .v2-bottom .deck .drawer{
+    top:calc(var(--u) * 8);
+    width:calc(var(--u) * 156);
+    max-width:calc(100% - calc(var(--u) * 32));
+  }
+  .v2-bottom .deck .drawer .dico{
+    width:calc(var(--u) * 34);height:calc(var(--u) * 36);
+  }
+  .v2-bottom .deck .drawer .dtitle{
+    font-size:calc(var(--u) * 12.5);
+  }
+  .v2-bottom .deck .drawer .dhint{
+    font-size:calc(var(--u) * 10);
+  }
+  .v2-bottom .deck .drawer .dsub{
+    font-size:calc(var(--u) * 8.5);
+  }
+}
+
+/* ---------- 15. 深色模式 ---------- */
+/* 官方【没有独立深色主题】—— 深色下只是把房间背景换成偏暗的版本，
+   组件（胶囊/圆钮/资料卡/文字）颜色**完全不变**。
+   所以这里只切背景图，不改任何 token，保证与官方一致。
+   ⚠ 触发器是 `<html data-theme="dark">`（lib/useTheme.ts 写入），不再用
+   `@media (prefers-color-scheme: dark)`：主题现在有「跟随系统 / 浅色 / 深色」三态，
+   手动选择与系统切换统一走这个属性，避免两套规则互相覆盖。 */
+:root[data-theme="dark"]{
+  /* 只替换背景图；其余 token 一律沿用浅色值 */
+  --qp-room-main:url('/qp-icons/bg/room-main-dark.jpg?v=5');
+  --qp-room-feed:url('/qp-icons/bg/room-feed-dark.jpg?v=5');
+  --qp-room-shower:url('/qp-icons/bg/room-shower-dark.jpg?v=5');
+  --qp-room-record:url('/qp-icons/bg/room-record-dark.jpg?v=5');
+  --qp-room-store:url('/qp-icons/bg/room-store-dark.jpg?v=5');
+  /* 状态栏采样色是唯一例外：它要跟背景图走（深色房间顶部明显更暗），
+     否则深色模式下状态栏还是浅色那条，比背景亮一截。取各 -dark 图顶部实测色。 */
+  --qp-sb-main:#A9722D;
+  --qp-sb-feed:#C39145;
+  --qp-sb-shower:#A3651D;
+  --qp-sb-record:#C18C3A;
+  --qp-sb-store:#2A2E38;
+}
+
+/* 房间背景由 JS 按 `html[data-scene]` 内联写到 html 上（见 setSceneAttr）：
+   键 = SCENE_INFO 的键（4 套房间场景 room-* + 20 款官方家居背景 home-*）。
+   注意：**必须写在 html 上** —— 背景图作用在 html 元素，而 CSS 变量只向下继承，
+   写在 body 上的覆写对父级 html 无效（曾踩坑：data-scene 变了但背景不动）。
+   下面这 4 条只是"JS 还没跑"的首帧兜底（早期版本靠它们切换）；
+   JS 一旦跑起来，内联的 --qp-room/--qp-statusbar 优先级更高、覆盖它们。
+   20 款家居背景 + 8 个职业/毕业主题都有官方夜间版（--qp-room-* 的深色值在
+   `:root[data-theme="dark"]` 里换成 *-dark 图，见 SCENE_INFO 的 dark 字段）。 */
+html[data-scene="feed"]{--qp-room:var(--qp-room-feed);--qp-statusbar:var(--qp-sb-feed)}
+html[data-scene="shower"]{--qp-room:var(--qp-room-shower);--qp-statusbar:var(--qp-sb-shower)}
+html[data-scene="record"]{--qp-room:var(--qp-room-record);--qp-statusbar:var(--qp-sb-record)}
+html[data-scene="store"]{--qp-room:var(--qp-room-store);--qp-statusbar:var(--qp-sb-store)}
+
+/* 内页（非总览）把 html 背景换成白色。
+   原因：body 的 padding-top 给状态栏留了安全区，露出的是 html 的底色 ——
+   总览页露出房间暖色图是对的，但内页顶栏是白的，露出暖色就很突兀
+   （真机 PWA 全屏实测：通知页顶部一条暖黄）。内页统一白底与顶栏衔接。 */
+html[data-page]:not([data-page="main"]){background-image:none;background-color:#fff}
+/* 职业树是整屏深棕页面：html 底色也跟着换。
+   否则 PWA 全屏时 body 的 padding-top 露出的是 html 底色（白），
+   职业树顶部就会白一条（用户实报）。
+   ⚠️ 特异性必须 ≥ 上面那条 `html[data-page]:not([data-page="main"])` 的 (0,2,1)
+   —— 裸的 `html[data-page="plan"]` 只有 (0,1,1)，会被压住（实测 htmlBg 仍为白）。
+   这里同样带一个 `:not()` 凑到 (0,2,1)，再靠后写胜出。 */
+html[data-page="plan"]:not([data-page="main"]){background-color:#5D4443}
+/* 冒险手账是米色页头（见 adv.css），同样不能让 PWA 顶部露出白底。
+   取冒险页渐变顶部的实测色，与 App.tsx 的 syncThemeColor 保持一致。 */
+html[data-page="adv"]:not([data-page="main"]){background-color:#FAF0DA}
+/* 实时画面页头是暖白半透明（见 live.css），PWA 顶部同样不能露白。 */
+html[data-page="shot"]:not([data-page="main"]){background-color:#FFFAF1}
+
+/* React 版的挂载点。旧版没有这一层（`.app` 直接挂在 `body` 下）。
+   注意两种改法的区别：
+   - `height:100%` 只修高度链（实测 html/body/#root/.app 都是 813、body 不可滚，
+     说明高度本来就够）——但**多出来的这一层会改变 iOS 对"根滚动器"的判定**：
+     body 的 overflow 被提升到 viewport 后，`overscroll-behavior:none` 压不住回弹
+     （WebKit 把该属性映射到 UIScrollView 的 elasticity，**根滚动器是特例**）。
+   - `display:contents` 让这层**在布局上消失** —— `.app` 直接成为 `body` 的布局子元素，
+     与旧版的 DOM 结构完全等价，这才是根治。
+   （Safari 11.1+ / Chrome 65+ 支持 display:contents）
+   ↑ 声明已集中到文件顶部 S0 区块。 */
+
+/* 总览页的滚动容器是 `section.home` 自己（它带 overflow-y:auto，页面里的浮动层都是
+   绝对定位，scrollHeight 由它们的最远边界决定），而它的 overscroll-behavior 是默认的
+   `auto` —— iOS 上滚到最顶/最底会多滑一截。内页的滚动发生在 body 上，那条已经由
+   body 的 overscroll-behavior:none 压住了，所以只有总览页有这个现象（用户实测确认：
+   「只有总览页有」「滚到顶部底部的时候多滑了一截」）。这里补上同一条。 */
+.home{overscroll-behavior:none}
+
+/* ---------- 设置页：照 QQ 宠物设置页（iOS 风格浅灰底 + 白卡分组） ---------- */
+section[data-page="set"]{
+  background:#F2F2F7;
+  /* 必须减掉顶部安全区：body 已经为状态栏加了 padding-top，
+     这里若用裸 100dvh，两者相加就比可视区高出一个安全区（要往下滑才见底）。
+     与 .home 同一套写法，顺序同样是 vh 在前、dvh 在后。 */
+  min-height:calc(100vh - env(safe-area-inset-top, 0px));
+  min-height:calc(100dvh - env(safe-area-inset-top, 0px));
+  /* 显式 height:auto —— 设置页内容会超一屏（二级分组），
+     height:100% 会让底色只画第一屏、滚下去就断层（同日修的内页通用问题）。 */
+  height:auto;
+  margin:0;padding:0 0 calc(var(--u) * 20);
+  border:0;border-radius:0;box-shadow:none;
+}
+section[data-page="set"] > h2{
+  display:none;   /* 原「设置 保存后下一轮调度生效」标题移除（改用分组标题） */
+}
+
+
+
+/* ---------- 设置页（照 QQ 宠物：顶栏 + 分组卡片） ---------- */
+/* 顶部导航栏：白底、返回箭头在左、标题居中 */
+.navhead{
+  position:relative;
+  display:flex;align-items:center;
+  height:calc(var(--u) * 48);
+  background:#fff;
+  border-bottom:1px solid #EDEDF0;
+  padding:0 calc(var(--u) * 12);
+}
+.navhead .backbtn{
+  width:calc(var(--u) * 34);height:calc(var(--u) * 34);
+  border:0;background:transparent;padding:0;cursor:pointer;
+  display:flex;align-items:center;justify-content:center;flex:none;
+}
+.navhead .backbtn img{width:62%;height:62%;object-fit:contain}
+.navhead .backbtn:active{opacity:.55}
+.navhead .navtitle{
+  /* **居中别用 transform**（2026-10-19 真机实测）。
+     iOS PWA 上 `left:50% + translateX(-50%)` 会把文字推进"半像素 + 独立合成层"，
+     栅格化时按 1x 而不是 3x 出字，表现出来就是**标题比同一页的列表文字糊一圈**
+     （用户实报「最顶部上半部的字会被模糊掉」；逐像素量：同页列表行的笔画边缘
+     梯度中位数 220，标题只有 61，而系统状态栏时间本来就是 343 的锐利值 ——
+     即"糊"跟安全区、跟背景色都无关，只跟这条 transform 有关）。
+     改成 absolute + 左右同时给 0 + text-align:center：位置完全一样，
+     但不再创建合成层。同理见 career-tree.css 的 .ct-title。 */
+  position:absolute;left:0;right:0;text-align:center;
+  font-size:calc(var(--u) * 17);font-weight:600;color:#1C1C1E;
+  white-space:nowrap;
+  pointer-events:none;
+}
+/* 一级列表：小节（标题在卡外 + 白卡内多行） */
+.msec{margin-top:calc(var(--u) * 16)}
+.msec:first-child{margin-top:calc(var(--u) * 10)}
+.menurow{cursor:pointer}
+.menurow:active{background:#F5F5F7}
+.menurow .chev{
+  color:#C7C7CC;font-size:calc(var(--u) * 18);line-height:1;
+  margin-left:auto;padding-left:calc(var(--u) * 6);
+}
+
+/* 顶栏右侧的附加信息（如日志的条数、冒险的场次） */
+.navhead .navmeta{
+  margin-left:auto;
+  font-size:calc(var(--u) * 11);
+  color:#8A8A8E;font-weight:400;
+  white-space:nowrap;
+  padding-right:calc(var(--u) * 4);
+}
+
+/* ---------- 内页统一排版（照设置页：浅灰底 + 白卡分节） ----------
+   注意选择器**不能用 `main section[data-page]`（直系子）**：加了 .page-slot
+   那层转场容器之后 section 不再是 main 的直系子，直系选择器会整条失效 ——
+   内页会退回 .card 的米色卡片样式（用户实报「除了设置页，其它页面背景都变成
+   淡黄色了」；设置页之所以正常，是因为它另有一条不带 `main >` 的
+   `section[data-page="set"]`）。这里一律用后代选择器。 */
+main section[data-page]:not([data-page="main"]){
+  background:#F2F2F7;
+  /* ⚠️ **height 必须是 auto、只能给 min-height:100%**（2026-10-23 用户实报
+     「冒险足迹那块背景有一条截断」）。
+     原先写的是 height:100%，于是内页盒子**永远只有一屏高**（实测冒险页
+     section=844px、内容 22558px）—— 底色渐变、圆角、box-shadow 都只画在那
+     844 高的盒子上，往下滚过第一屏后，盒子的底边和投影就横穿在内容中间，
+     看起来就是"背景被截断"（截图那条渐变带的位置正好 = 844 − scrollTop）。
+     高度链本身不受影响：min-height:100% 仍要求父级高度确定（.page-slot 是
+     absolute+inset:0，满足），而内容超长时盒子会跟着长。
+     **例外：职业树 / 实时画面这两个"整屏"页必须保持一屏高**（它们的内部
+     布局依赖 height 100%：.ct-page 的 height:100%、.shotbody 的 flex:1），
+     分别在 career-tree.css / live.css 里显式写回 height:100%。 */
+  height:auto;
+  min-height:100%;
+  /* ⚠️ 左右必须是 auto（居中）。**不能写 `margin:0` 简写** —— 简写会把左右 auto
+     一起重置成 0，于是限宽后的内页全部**贴左**、右边空一大片：
+     用户截图实报职业树「左边一条、右边全空」，就是这个简写覆盖造成的
+     （同一块里 box-shadow:none 也照样把上面的阴影压掉了）。
+     这条属于"同一条规则里后写的简写覆盖前面的长写"，改的时候别顺手合并回去。 */
+  margin:0 auto;
+  padding:0 0 calc(var(--u) * 24);
+  border:0;border-radius:0;
+
+  /* 版心限宽（2026-10-20 加）：宽屏下所有内页与总览 V2 一样收进 --page-max 居中。
+     不加这条时 1440 宽实测：设置页 .fsec 拉到 1416px、标签与控件相隔 1400px、
+     冒险页图表被水平拉伸 4.07 倍、日志页缩略图每张 273×607。
+     --u 恒为 1px（见 lib/stage.ts），所以宽度方向只能靠版心收、不能指望缩放。
+     职业树是例外（矩阵要横滑、一屏 4.3 列），用更宽的 --ct-page-max，
+     见 career-tree.css 末尾那条覆盖。 */
+  max-width:var(--page-max);
+  /* 与 .v2-home 同款包边：两侧留出底色，视觉上是一条"手机列"。
+     限宽不影响高度链（height/min-height 仍是 100%，S0 契约不动）。 */
+  box-shadow:0 0 0 1px rgba(0,0,0,.06),0 8px 40px rgba(0,0,0,.18);
+}
+/* 内页专属规则的特异性坑（**将来加内页规则还会踩到，别删这段**）：内页容器那条
+   `main section[data-page]:not([data-page="main"])` 的特异性是 (0,2,2)
+   —— `:not()` 括号里的参数也计入；而裸的 `section[data-page="adv"]` 只有 (0,1,1)、
+   `main section[data-page="adv"]` 也只有 (0,1,2)，都会被它压住、padding 完全不生效
+   （实测两次：图表始终贴在 x=0，探针读到 paddingLeft=0）。当年是靠补上 `.card` 类
+   凑到同特异性 (0,2,2)、再靠"后写的胜出"生效。
+
+   ——历史说明（已删除）——
+   这里原来有一段临时补丁：给冒险 / 职业两页单独补
+   `padding-left/right: 14u`，并把 .advcap / .subh / .advchart / #advMeta / #planMeta
+   的间距换成 u 单位。起因是这两页的元素（.advcap/.advlist/.subline/.planbars/.subh/
+   .plansteps…）都不自带左右内边距，而内页容器只有 `padding: 0 0 24u`，真机上内容从屏幕
+   最左开始、图表贴着两条边（用户截图实测）；设置页 / 日志页不受影响是因为它们早已走
+   `.pgsec` 骨架（自带 `margin:0 12u` + `padding:12u 14u`，内容距边 26u）。
+   现在冒险页 / 职业页也全部改用 `.pgsec` 骨架分节，这条补丁不但多余、留着还会叠成
+   双重内边距，所以整段移除。**内页内容的水平内缩一律由 `.pgsec` 提供，不要再加
+   页面级 padding。** */
+
+/* 分节：小标题（卡外） + 白卡（卡内） */
+.pgsec{margin-top:calc(var(--u) * 14)}.pgsec:first-of-type{margin-top:calc(var(--u) * 10)}
+.pgsec > .pgsec-t{
+  font-size:calc(var(--u) * 11.5);color:#8A8A8E;
+  padding:0 calc(var(--u) * 16) calc(var(--u) * 6);
+}
+.pgsec > .pgsec-c{
+  background:#fff;
+  border-radius:calc(var(--u) * 12);
+  margin:0 calc(var(--u) * 12);
+  padding:calc(var(--u) * 12) calc(var(--u) * 14);
+  box-shadow:0 1px 2px rgba(0,0,0,.04);
+  overflow:hidden;
+}
+/* 卡内的标题/图表不再自带边框与底色 */
+.pgsec-c .advchart,.pgsec-c .advlist,.pgsec-c .advtip{background:transparent;border:0}
+.pgsec-c .advcap:first-child{margin-top:0}
+.pgsec-t + .pgsec-c > .advcap:first-child{margin-top:0}
+/* 内页里原橙色竖条小节标题 -> 灰色小字 */
+main section[data-page]:not([data-page="main"]) .subh{
+  font-size:calc(var(--u) * 11.5);color:#8A8A8E;letter-spacing:0;
+  margin:calc(var(--u) * 14) calc(var(--u) * 16) calc(var(--u) * 2);padding:0;
+}
+/* 内页按钮/提示与卡片对齐 */
+main section[data-page]:not([data-page="main"]) > .savebtn,
+main section[data-page]:not([data-page="main"]) > .btnrow2,
+main section[data-page]:not([data-page="main"]) > .saveMsg,
+main section[data-page]:not([data-page="main"]) > .plannote{
+  margin-left:calc(var(--u) * 12);margin-right:calc(var(--u) * 12);
+}
+
+/* ---------- 好友名选择器（下拉 + 手输兜底） ---------- */
+.fpick{display:flex;align-items:center;justify-content:flex-end;gap:calc(var(--u) * 6);
+  flex:1;min-width:0;max-width:62%}
+.fpsel{
+  border:0;background:transparent;color:#8A8A8E;
+  font-size:calc(var(--u) * 14);text-align:right;
+  padding:calc(var(--u) * 4) 0;max-width:100%;min-width:0;
+  -webkit-appearance:none;appearance:none;   /* 去掉 iOS 默认箭头，保持简洁 */
+  text-align-last:right;
+}
+.fpinput{
+  border:0;background:transparent;color:#8A8A8E;
+  /* ≥16px：iOS 聚焦 <16px 输入框会放大视口（见 .form 控件那条） */
+  font-size:max(16px, calc(var(--u) * 14));text-align:right;
+  padding:calc(var(--u) * 4) 0;width:calc(var(--u) * 140);
+}
+.fpinput.hide{display:none}
+
+/* ============================================================
+   内页"手机形态"覆盖（必须放在内页基础规则之后）
+   ------------------------------------------------------------
+   ⚠️ **位置有讲究**：这几条与内页基础规则特异性相同（都是 (0,2,2)），
+   靠"后写的胜出"。历史上它们被写在内页基础规则**之前**（1786 行 vs 1940 行），
+   于是被整条压掉、从未生效 —— 2026-10-23 用户截图实报「冒险足迹那块背景有
+   截断」，量出来一半原因就是手机上还带着那圈 1px 描边 + 40px 投影
+   （盒子只有一屏高，滚过去就露出来）。
+   ============================================================ */
+@media (max-width: 639px) {
+  /* 视口窄于版心时，限宽规则退化成"满宽 + 一圈阴影边框" —— 手机上是多余的边。 */
+  main section[data-page]:not([data-page="main"]) {
+    box-shadow: none;
+    max-width: none;
+  }
+}
