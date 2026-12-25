@@ -157,9 +157,16 @@ function setStatus(s) {
 function acquireCpuWakeLock() {
     try {
         let pm = context.getSystemService(android.content.Context.POWER_SERVICE);
-        cpuWakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "qqpet:mobile_cpu");
-        cpuWakeLock.acquire();
-        _appendLog("已开启 CPU 唤醒锁（息屏不断定时器）");
+        if (pm.isPowerSaveMode && pm.isPowerSaveMode()) {
+            _appendLog("警告: 系统「省电模式」已开启！息屏可能冻结定时器，请关闭省电模式");
+        }
+        if (!cpuWakeLock) {
+            cpuWakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "qqpet:mobile_cpu");
+        }
+        if (!cpuWakeLock.isHeld()) {
+            cpuWakeLock.acquire();
+            _appendLog("已开启 CPU 唤醒锁（息屏不断定时器）");
+        }
     } catch (e) {
         _appendLog("CPU 唤醒锁获取失败: " + e);
     }
@@ -502,6 +509,7 @@ function parseCountdownSeconds(items) {
 
 // 省电深睡：息屏纯 CPU 定时等待，不中途点亮屏幕；每 5s 响应暂停/停止
 function sleepSmart(waitSec, label) {
+    acquireCpuWakeLock();
     let clamped = Math.max(15, Math.min(Math.round(waitSec), CONFIG.maxSleepMin * 60));
     let targetTs = Date.now() + clamped * 1000;
     setStatus(label + " → " + formatClock(targetTs) + " 唤醒");
