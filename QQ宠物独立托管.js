@@ -1,13 +1,13 @@
 /**
- * QQ 宠物纯手机独立托管脚本（AutoJs6 v6.8.1 + PP-OCRv5 离线插件版）
- * 免 Root / 零注入 / 不改 QQ / 全活动 OCR 精确倒计时省电休眠
+ * QQ 宠物纯手机独立托管脚本 v2.0.0（AutoJs6 v6.8.1 + PP-OCRv5 离线插件版）
+ * 免 Root / 零注入 / 不改 QQ / 全面适配新版「出门玩法」v2 UI + AlarmClock 零误差唤醒
  *
- * 特性：
- * - 学习 / 打工 / 冒险全部通过 PP-OCRv5 识别真实剩余倒计时，直接息屏睡到结束 +12 秒再唤醒（省电 85%+）
- * - 自动适配初级 / 中级 / 高级 / 进修学院全部课程顺序，避免升级后点错科目
- * - 金币连续 3 次复读校验确实 < 阈值才打工
- * - 自己家福袋课后自动领取；护理坚持手动 OCR（<75 → >=90，绝不点一键护理）
- * - CPU 唤醒锁（PARTIAL_WAKE_LOCK）保证息屏不断定时器，屏幕照常熄灭省电
+ * v2.0.0 核心特性：
+ * - 适配新版学园页：「智力 / 力量 / 魅力」三页签直选，优先挑紫框隐藏职业课程（如力量「武术家」基础拳法训练 +43）
+ * - 适配新版职业小镇：2×2「工作委托」自动白嫖「今日可免费刷新一次」，自动挑选最高金币委托（严禁雇佣/买刷新券）
+ * - 适配新版进行中/结算页：识别「制作中/工作中 MM:SS」、「恭喜完成 / 再学一次 / 再次打工」，精确记录属性/学分/工分/金币
+ * - 修复毕业升年级死循环：隐藏悬浮条后按高→低遍历学园建筑，遇到已毕业「去找同学玩」关闭继续试下一所
+ * - 硬件级精确唤醒：AlarmManager.setAlarmClock() 穿透鸿蒙 PowerGenie 休眠与 Doze（实测误差 0s）
  * - 再次启动本脚本会自动停止旧实例，避免重复多开
  */
 
@@ -25,7 +25,10 @@
 
 // ===================== 用户可调配置 =====================
 const CONFIG = {
+    version: "2.0.0",
     subject: "力量",             // 主修科目："力量" | "智力" | "魅力"
+    preferJobCourse: true,       // v2 学园优先挑隐藏/进阶职业徽章课程（如力量型「武术家」+43）
+    useFreeWorkRefresh: true,    // v2 职业小镇看到「今日可免费刷新一次」自动免费刷新（绝不花券或雇佣）
     coinThreshold: 100,          // 金币低于此值（连续 3 次复读确认）才去打工
     energyThreshold: 75,         // 体力低于此值开始喂食
     energyTarget: 90,            // 喂食到 >= 此值停止
@@ -49,6 +52,7 @@ const CONFIG = {
     emptyItemCooldownMin: 30,    // 饼干/香皂耗尽后的冷却时间（分钟，避免反复空开面板）
     wakeBufferSec: 12,           // 活动结束倒计时额外缓冲秒数
     maxSleepMin: 60,             // 单次息屏深睡上限（分钟；<=60m 的课/打工一次睡到结束）
+    useAlarmClock: true,         // 优先使用 AlarmManager.setAlarmClock 穿透鸿蒙休眠/Doze 准点唤醒
     maxFeedSteps: 8,             // 单次喂食最多点击次数
     maxScrubRounds: 18,          // 单次洗澡最多搓洗回合
     checkModeOnly: false,        // 设为 true 时只执行一轮自检并退出
@@ -72,6 +76,10 @@ let floatyWin = null;
 let ocrReady = false;
 let activeOcrMode = "auto";
 let cpuWakeLock = null;
+let activeAlarmPi = null;
+let activeAlarmReceiver = null;
+const ALARM_ACTION = "com.qqpet.mobile.ALARM_WAKE";
+const ALARM_REQ_CODE = 260126;
 
 // 不同主修属性对应的官方职业小镇打工优先级（隐藏职业 > 进阶职业 > 基础兜底，数据核自 fivepet.cn）
 const WORK_PRIORITY_BY_SUBJECT = {
@@ -90,9 +98,9 @@ function getWorkCandidates() {
 
 // 不同主修属性对应的官方职业分支信息（数据核自 fivepet.cn）
 const BRANCH_META = {
-    "力量": { branch: "力量型", advJob: "大厨(咕噜厨房)", hiddenJob: "武术家(竹影武馆)" },
-    "智力": { branch: "智力型", advJob: "侦探/大魔法师", hiddenJob: "梦境旅人(云朵梦舍)" },
-    "魅力": { branch: "魅力型", advJob: "画家(彩虹画室)", hiddenJob: "大明星(闪耀星屋)" },
+    "力量": { branch: "力量型", advJob: "大厨(咕噜厨房)", hiddenJob: "武术家(竹影武馆)", jobBadges: ["武术家", "大厨", "厨师"] },
+    "智力": { branch: "智力型", advJob: "侦探/大魔法师", hiddenJob: "梦境旅人(云朵梦舍)", jobBadges: ["梦境", "魔法师", "侦探"] },
+    "魅力": { branch: "魅力型", advJob: "画家(彩虹画室)", hiddenJob: "大明星(闪耀星屋)", jobBadges: ["大明星", "明星", "画家"] },
 };
 
 // fivepet.cn 实测官方短课表：[阶段, 年级名, 满学分, 短课分钟, 学分/节, 基础属性/节, 学费/节]
@@ -174,6 +182,21 @@ function acquireCpuWakeLock() {
 function releaseCpuWakeLock() {
     try {
         if (cpuWakeLock && cpuWakeLock.isHeld()) cpuWakeLock.release();
+    } catch (e) {}
+}
+function cancelActiveAlarm() {
+    try {
+        if (activeAlarmPi) {
+            let am = context.getSystemService(android.content.Context.ALARM_SERVICE);
+            am.cancel(activeAlarmPi);
+            activeAlarmPi = null;
+        }
+    } catch (e) {}
+    try {
+        if (activeAlarmReceiver) {
+            context.unregisterReceiver(activeAlarmReceiver);
+            activeAlarmReceiver = null;
+        }
     } catch (e) {}
 }
 
@@ -405,28 +428,54 @@ function formatForecastShort() {
         _shortNum(fc.d1.val) + " 7天:" + _shortNum(fc.d7.val) + " 30天:" + _shortNum(fc.d30.val);
 }
 
-// 从结算成绩单 OCR 实时累加属性与学分（如「学分+10」「力量+6」）
+// 从结算页实时累加属性、学分、工分与金币（兼容 v2「恭喜完成」content-desc 与 OCR 兜底）
 function parseAndRecordSettlement() {
-    let img = grabScreen();
-    if (!img) return;
+    let gotCred = 0, gotAttr = null, gotVal = 0, gotWork = 0, gotCoin = 0;
+    // 1) 优先读取 v2 结算页精准无障碍节点（如 desc='学分 +50' / '力量 +43' / '工分 +41' / '金币 +341'）
     try {
-        let items = ocrRegion(img, 0.0, 0.42, 1.0, 0.68, 1);
-        let gotCred = 0, gotAttr = null, gotVal = 0;
-        for (let i = 0; i < items.length; i++) {
-            let t = items[i].text;
-            let mc = t.match(/学分\+(\d+)/);
+        let all = descMatches(/.+/).find();
+        for (let i = 0; i < all.size(); i++) {
+            let d = String(all.get(i).desc() || "").replace(/\s+/g, "");
+            let mc = d.match(/学分\+(\d+)/);
             if (mc && parseInt(mc[1], 10) > gotCred) gotCred = parseInt(mc[1], 10);
-            let ma = t.match(/(力量|智力|魅力)\+(\d+)/);
+            let ma = d.match(/(力量|智力|魅力)\+(\d+)/);
             if (ma) { gotAttr = ma[1]; gotVal = parseInt(ma[2], 10); }
+            let mw = d.match(/工分\+(\d+)/);
+            if (mw && parseInt(mw[1], 10) > gotWork) gotWork = parseInt(mw[1], 10);
+            let mcoin = d.match(/金币\+(\d+)/);
+            if (mcoin && parseInt(mcoin[1], 10) > gotCoin) gotCoin = parseInt(mcoin[1], 10);
         }
-        if (gotCred > 0) _addCredits(gotCred);
-        if (gotAttr && gotVal > 0) {
-            _setAttr(gotAttr, _getAttr(gotAttr) + gotVal);
-            _appendLog("成绩单实录: " + gotAttr + "+" + gotVal + (gotCred > 0 ? " 学分+" + gotCred : "") +
-                " → 累计 " + _getAttr(gotAttr));
+    } catch (e) {}
+
+    // 2) 若节点未读全，OCR 兜底（覆盖 v1/v2 结算页 0.42~0.85H）
+    if (gotCred === 0 && gotVal === 0 && gotWork === 0 && gotCoin === 0) {
+        let img = grabScreen();
+        if (img) {
+            try {
+                let items = ocrRegion(img, 0.0, 0.42, 1.0, 0.85, 1);
+                for (let i = 0; i < items.length; i++) {
+                    let t = items[i].text;
+                    let mc = t.match(/学分\+(\d+)/);
+                    if (mc && parseInt(mc[1], 10) > gotCred) gotCred = parseInt(mc[1], 10);
+                    let ma = t.match(/(力量|智力|魅力)\+(\d+)/);
+                    if (ma) { gotAttr = ma[1]; gotVal = parseInt(ma[2], 10); }
+                    let mw = t.match(/工分\+(\d+)/);
+                    if (mw && parseInt(mw[1], 10) > gotWork) gotWork = parseInt(mw[1], 10);
+                    let mcoin = t.match(/金币\+(\d+)/);
+                    if (mcoin && parseInt(mcoin[1], 10) > gotCoin) gotCoin = parseInt(mcoin[1], 10);
+                }
+            } finally {
+                img.recycle();
+            }
         }
-    } finally {
-        img.recycle();
+    }
+    if (gotCred > 0) _addCredits(gotCred);
+    if (gotAttr && gotVal > 0) {
+        _setAttr(gotAttr, _getAttr(gotAttr) + gotVal);
+        _appendLog("成绩单实录: " + gotAttr + "+" + gotVal + (gotCred > 0 ? " 学分+" + gotCred : "") +
+            " → 累计 " + _getAttr(gotAttr));
+    } else if (gotWork > 0 || gotCoin > 0) {
+        _appendLog("打工结算实录: " + (gotCoin > 0 ? "金币+" + gotCoin + " " : "") + (gotWork > 0 ? "工分+" + gotWork : ""));
     }
 }
 
@@ -507,18 +556,123 @@ function parseCountdownSeconds(items) {
     return null;
 }
 
-// 省电深睡：息屏纯 CPU 定时等待，不中途点亮屏幕；每 5s 响应暂停/停止
+// 省电深睡：息屏注册系统级精确闹钟（AlarmClock → ExactIdle → 普通休眠兜底），穿透鸿蒙 PowerGenie 休眠与 Doze
 function sleepSmart(waitSec, label) {
     acquireCpuWakeLock();
     let clamped = Math.max(15, Math.min(Math.round(waitSec), CONFIG.maxSleepMin * 60));
-    let targetTs = Date.now() + clamped * 1000;
-    setStatus(label + " → " + formatClock(targetTs) + " 唤醒");
-    while (running && Date.now() < targetTs) {
-        if (paused) {
-            sleep(1500);
-            continue;
+    let nowMs = Number(java.lang.System.currentTimeMillis());
+    let targetTs = nowMs + clamped * 1000;
+
+    // 短于 20 秒的等待直接 sleep，避免频繁注册/取消系统闹钟
+    if (clamped < 20) {
+        setStatus(label + " → " + formatClock(targetTs) + " 唤醒");
+        while (running && Number(java.lang.System.currentTimeMillis()) < targetTs) {
+            if (paused) { sleep(1500); continue; }
+            sleep(Math.min(5000, Math.max(500, targetTs - Number(java.lang.System.currentTimeMillis()))));
         }
-        sleep(Math.min(5000, Math.max(500, targetTs - Date.now())));
+        return;
+    }
+
+    cancelActiveAlarm();
+    let latch = new java.util.concurrent.CountDownLatch(1);
+    let alarmFired = false;
+    let mode = "Fallback";
+    let receiver = null;
+    let pi = null;
+    let am = null;
+
+    try {
+        am = context.getSystemService(android.content.Context.ALARM_SERVICE);
+        let piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+        if (android.os.Build.VERSION.SDK_INT >= 23) {
+            piFlags |= android.app.PendingIntent.FLAG_IMMUTABLE;
+        }
+        let alarmIntent = new android.content.Intent(ALARM_ACTION);
+        alarmIntent.setPackage(context.getPackageName());
+        pi = android.app.PendingIntent.getBroadcast(context, ALARM_REQ_CODE, alarmIntent, piFlags);
+
+        receiver = new android.content.BroadcastReceiver({
+            onReceive: function () {
+                try {
+                    let pm = context.getSystemService(android.content.Context.POWER_SERVICE);
+                    let wl = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "qqpet:alarm_wake");
+                    wl.acquire(25000);
+                } catch (e) {}
+                alarmFired = true;
+                try { latch.countDown(); } catch (e) {}
+            }
+        });
+        let filter = new android.content.IntentFilter(ALARM_ACTION);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            // Android 13+/targetSdk 34+ 动态广播需显式指定 RECEIVER_NOT_EXPORTED (4)
+            context.registerReceiver(receiver, filter, 4);
+        } else {
+            context.registerReceiver(receiver, filter);
+        }
+        activeAlarmReceiver = receiver;
+        activeAlarmPi = pi;
+
+        if (CONFIG.useAlarmClock && android.os.Build.VERSION.SDK_INT >= 21) {
+            try {
+                let launchIntent = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+                let showPi = launchIntent
+                    ? android.app.PendingIntent.getActivity(context, ALARM_REQ_CODE + 1, launchIntent, piFlags)
+                    : pi;
+                let info = new android.app.AlarmManager.AlarmClockInfo(targetTs, showPi);
+                am.setAlarmClock(info, pi);
+                mode = "AlarmClock";
+            } catch (e) {
+                _appendLog("setAlarmClock 不可用，切换 ExactIdle: " + e);
+            }
+        }
+        if (mode === "Fallback") {
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, targetTs, pi);
+                mode = "ExactIdle";
+            } else {
+                am.setExact(android.app.AlarmManager.RTC_WAKEUP, targetTs, pi);
+                mode = "Exact";
+            }
+        }
+    } catch (e) {
+        _appendLog("精确闹钟注册失败，回退普通唤醒锁休眠: " + e);
+        cancelActiveAlarm();
+        receiver = null;
+        pi = null;
+        mode = "Fallback";
+    }
+
+    setStatus(label + " → " + formatClock(targetTs) + " 唤醒(" + mode + ")");
+    try {
+        while (running) {
+            if (paused) {
+                sleep(1500);
+                continue;
+            }
+            let remainMs = targetTs - Number(java.lang.System.currentTimeMillis());
+            if (alarmFired || remainMs <= 0) break;
+            if (mode !== "Fallback") {
+                try {
+                    latch.await(Math.min(5000, Math.max(500, remainMs)), java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (e) {
+                    sleep(Math.min(5000, Math.max(500, remainMs)));
+                }
+            } else {
+                sleep(Math.min(5000, Math.max(500, remainMs)));
+            }
+        }
+    } finally {
+        cancelActiveAlarm();
+        acquireCpuWakeLock();
+    }
+
+    let delaySec = Math.round((Number(java.lang.System.currentTimeMillis()) - targetTs) / 1000);
+    if (running && !paused) {
+        if (delaySec > 60) {
+            _appendLog("提示: 实际延迟唤醒 +" + delaySec + "s (方式=" + mode + ", alarmFired=" + alarmFired + ")");
+        } else if (alarmFired) {
+            _appendLog("精确闹钟已准点唤醒 (方式=" + mode + ", 误差=" + delaySec + "s)");
+        }
     }
 }
 
@@ -1276,8 +1430,23 @@ function checkOutMap() {
     rsleep(2000, 2800);
     dismissCareerPopup();
 
-    if (desc("分享").exists()) {
-        // 先 OCR 记录本次结算的实际属性/学分增量，再退出结算页
+    // 兼容 v1 (desc("分享")) 与 v2（「恭喜完成 / 本次获得 / 再学一次 / 再次打工」）结算页
+    let isSettled = desc("分享").exists();
+    let img = grabScreen();
+    let items = [];
+    if (img) {
+        try {
+            items = ocrAll(img);
+        } finally {
+            img.recycle();
+        }
+    }
+    if (!isSettled) {
+        isSettled = Boolean(findOcr(items, "恭喜完成") || findOcr(items, "再学一次") ||
+            findOcr(items, "再次打工") || (findOcr(items, "本次获得") && findOcr(items, "分享")));
+    }
+    if (isSettled) {
+        // 先记录实际属性/学分/工分/金币，再点返回退出（绝不碰带「广告任务」标签的道具）
         try { parseAndRecordSettlement(); } catch (e) {}
         let quitBtn = desc("返回").findOnce();
         if (quitBtn && quitBtn.bounds().width() > 0) clickNode(quitBtn); else back();
@@ -1285,20 +1454,26 @@ function checkOutMap() {
         setStatus("已自动结算上一轮活动");
         return { state: "settled", remSec: null };
     }
-    let img = grabScreen();
-    if (!img) return { state: "unknown", remSec: null };
-    try {
-        let items = ocrAll(img);
-        let remSec = parseCountdownSeconds(items.filter(function (it) { return it.y >= H * 0.72; }));
-        if (findOcr(items, "正在学习")) return { state: "busy_school", remSec: remSec };
-        if (findOcr(items, "正在打工")) return { state: "busy_work", remSec: remSec };
-        if (findOcr(items, "正在冒险") || findOcr(items, "冒险中")) return { state: "busy_adv", remSec: remSec };
-        if (btnDesc === "学习" && desc("鼓励宠物").exists()) return { state: "busy_school", remSec: remSec };
-        if (btnDesc === "打工" && desc("鼓励宠物").exists()) return { state: "busy_work", remSec: remSec };
-        return { state: "idle", remSec: null };
-    } finally {
-        img.recycle();
+    // 兼容 v2 进行中卡片（y: 0.34~0.58H「制作中 59:59」「工作中 44:58」）与 v1 底部栏（y>=0.72H）
+    let midCd = parseCountdownSeconds(items.filter(function (it) { return it.y >= H * 0.34 && it.y <= H * 0.58; }));
+    let botCd = parseCountdownSeconds(items.filter(function (it) { return it.y >= H * 0.72; }));
+    let remSec = midCd !== null ? midCd : botCd;
+    if (findOcr(items, "制作中") || findOcr(items, "学习中") || findOcr(items, "正在学习")) {
+        return { state: "busy_school", remSec: remSec };
     }
+    if (findOcr(items, "工作中") || findOcr(items, "打工中") || findOcr(items, "正在打工")) {
+        return { state: "busy_work", remSec: remSec };
+    }
+    if (findOcr(items, "正在冒险") || findOcr(items, "冒险中")) {
+        return { state: "busy_adv", remSec: remSec };
+    }
+    if (btnDesc === "学习" && (desc("鼓励宠物").exists() || findOcr(items, "召回"))) {
+        return { state: "busy_school", remSec: remSec };
+    }
+    if (btnDesc === "打工" && (desc("鼓励宠物").exists() || findOcr(items, "召回"))) {
+        return { state: "busy_work", remSec: remSec };
+    }
+    return { state: "idle", remSec: null };
 }
 
 function handleLowStatPopup() {
@@ -1311,7 +1486,7 @@ function handleLowStatPopup() {
     return false;
 }
 
-// ===================== 全阶段学园自动选课 =====================
+// ===================== 全阶段学园自动选课（v2.0.0 全面适配新版三页签 + 职业课程优先） =====================
 function detectSchoolStage(items) {
     // 优先匹配带「年级」或「研修生」的面板标题（避开顶部状态栏已毕业旧学园）
     for (let i = 0; i < items.length; i++) {
@@ -1354,7 +1529,6 @@ function selectSubjectCard() {
         let order = stage ? STAGE_ORDER[stage] : null;
         if (order && order[CONFIG.subject] !== undefined) {
             let idx = order[CONFIG.subject];
-            // 三栏中心：1/5、3/5、9/10 屏宽，卡片行 y≈0.63H
             let xPct = idx === 0 ? 0.22 : (idx === 1 ? 0.56 : 0.86);
             jitterTap(Math.round(W * xPct), Math.round(H * 0.63));
             rsleep(900, 1300);
@@ -1365,99 +1539,384 @@ function selectSubjectCard() {
     }
 }
 
-function startStudy() {
-    for (let attempt = 1; attempt <= 3; attempt++) {
-        dismissCareerPopup();
-        if (desc("去上课").exists()) break;
-        if (isMainPage()) {
-            let btn = getActivityButton();
-            if (btn) { clickNode(btn); rsleep(1800, 2500); }
-        }
-        let schoolBtn = desc("study").findOne(2000);
-        if (schoolBtn) {
-            clickNode(schoolBtn);
-        } else {
-            let img = grabScreen();
-            if (img) {
-                let hit = findOcr(ocrAll(img), "宠物学园");
-                img.recycle();
-                if (hit) jitterTap(hit.x, hit.y);
-            }
-        }
-        rsleep(2000, 2800);
-        if (!desc("去上课").exists() && !desc("去找同学玩").exists()) {
-            // 优先点当前未锁定的学园建筑（排除带锁标记的建筑，从高阶到低阶回退初级学园）
-            setFloatyVisible(false);
-            let img = grabScreen();
-            if (img) {
-                let items = ocrAll(img);
-                img.recycle();
-                let order = ["进修学院", "高级学园", "中级学园", "初级学园"];
-                let hit = null;
-                for (let k = 0; k < order.length && !hit; k++) {
-                    for (let j = 0; j < items.length; j++) {
-                        let tx = items[j].text;
-                        if (tx.indexOf(order[k]) >= 0 && tx.indexOf("锁") < 0 && tx.indexOf("未") < 0 && items[j].y > H * 0.14) {
-                            hit = items[j];
-                            break;
-                        }
-                    }
-                }
-                if (hit) {
-                    jitterTap(hit.x, hit.y);
-                    rsleep(1600, 2200);
-                    // 若误点到锁住的高阶建筑未打开「去上课」，兜底直接点左上方的「初级学园」
-                    if (!desc("去上课").exists() && !desc("去找同学玩").exists()) {
-                        let pri = items.filter(function (it) { return it.text.indexOf("初级学园") >= 0; })[0];
-                        if (pri) {
-                            jitterTap(pri.x, pri.y);
-                            rsleep(1600, 2200);
-                        }
-                    }
-                }
-            }
-            setFloatyVisible(true);
-        }
-        if (desc("去上课").exists() || desc("去找同学玩").exists()) break;
-        _appendLog("进入学园第 " + attempt + " 次未见到去上课，重试");
+function _isSchoolPanelV2(items) {
+    if (findOcr(items, "去学习") || findOcr(items, "未解锁") || findOcr(items, "已完成课时")) return true;
+    return Boolean(findOcr(items, "智力") && findOcr(items, "力量") && findOcr(items, "魅力") && findOcr(items, "学分"));
+}
+
+function _isSchoolPanelOpen(items) {
+    if (desc("去上课").exists() || desc("去学习").exists() || descContains("金币不足").exists() || descContains("打工补充").exists()) {
+        return true;
     }
-    if (desc("去找同学玩").exists()) {
-        closeSmallPopup();
-        setStatus("检测到毕业，返回重进学园");
+    return _isSchoolPanelV2(items);
+}
+
+function _readV2BottomInfo(items) {
+    let bot = items.filter(function (it) { return it.y >= H * 0.72; });
+    let joined = bot.map(function (it) { return it.text; }).join(" ");
+    let durMin = 0;
+    let mh = joined.match(/(\d+)小时(?:(\d+)分)?/);
+    if (mh) durMin = parseInt(mh[1], 10) * 60 + (mh[2] ? parseInt(mh[2], 10) : 0);
+    else {
+        let mm = joined.match(/(\d+)分钟/);
+        if (mm) durMin = parseInt(mm[1], 10);
+    }
+    let goHit = findOcr(bot, "去学习");
+    let studyingHit = findOcr(bot, "学习中");
+    let locked = Boolean(findOcr(bot, "未解锁") || findOcr(bot, "前置课程"));
+    let coinShort = Boolean(findOcr(bot, "金币不足") || findOcr(bot, "打工补充"));
+    let cost = 0;
+    let mc = joined.match(/-(\d{2,4})/);
+    if (mc) cost = parseInt(mc[1], 10);
+    return { durMin: durMin, goHit: goHit, studyingHit: studyingHit, locked: locked, coinShort: coinShort, cost: cost };
+}
+
+function _startStudyV2(items, initCoins) {
+    // 1) 从顶部黑板同步当前学园与年级（如「中级学园 1年级」）
+    let stage = detectSchoolStage(items.filter(function (it) { return it.y < H * 0.28; }));
+    if (stage) _appendLog("v2 学园页面已识别: " + stage);
+
+    // 2) 点击主修科目页签（智力 / 力量 / 魅力，位于 y: 0.22~0.34H）
+    let tabItems = items.filter(function (it) { return it.y >= H * 0.22 && it.y <= H * 0.34; });
+    let tabHit = findOcr(tabItems, CONFIG.subject);
+    if (tabHit) {
+        jitterTap(tabHit.x, tabHit.y);
+        rsleep(1000, 1400);
+        _appendLog("已切换至页签: " + CONFIG.subject);
+    } else {
+        // 兜底三页签比例位置（实测 智力0.19W / 力量0.52W / 魅力0.81W，y≈0.275H）
+        let xp = CONFIG.subject === "智力" ? 0.19 : (CONFIG.subject === "力量" ? 0.52 : 0.81);
+        jitterTap(Math.round(W * xp), Math.round(H * 0.275));
+        rsleep(1000, 1400);
+    }
+
+    // 3) 重新抓屏识别该页签下全部课程卡片（3 列网格，y: 0.31~0.73H）
+    let img = grabScreen();
+    if (!img) return false;
+    let gridItems = [];
+    try {
+        gridItems = ocrAll(img);
+    } finally {
+        img.recycle();
+    }
+    let initBot = _readV2BottomInfo(gridItems);
+    if (initBot.studyingHit) {
+        _appendLog("检测到当前课程已在学习中");
+        return true;
+    }
+
+    // 收集可选课程坐标（优先找紫框职业徽章，如「武术家」，再按从上到下、从左到右兜底全部卡片格位）
+    let badges = (BRANCH_META[CONFIG.subject] && BRANCH_META[CONFIG.subject].jobBadges) || [];
+    let cardTargets = [];
+    if (CONFIG.preferJobCourse && badges.length) {
+        for (let b = 0; b < badges.length; b++) {
+            for (let i = 0; i < gridItems.length; i++) {
+                let it = gridItems[i];
+                if (it.y > H * 0.30 && it.y < H * 0.73 && it.text.indexOf(badges[b]) >= 0) {
+                    // 徽章在卡片右上角，往左下偏移一点点即卡片中心
+                    let tx = Math.max(Math.round(W * 0.15), Math.min(Math.round(W * 0.85), it.x - Math.round(W * 0.06)));
+                    let ty = Math.min(Math.round(H * 0.70), it.y + Math.round(H * 0.06));
+                    cardTargets.push({ x: tx, y: ty, tag: "职业课程:" + badges[b] });
+                }
+            }
+        }
+    }
+    // 常规 3 列网格候选位置（最多两行 6 格；只点确实有文字的卡片，避免点空白）
+    let cols = [0.21, 0.50, 0.80];
+    let rows = [0.41, 0.59];
+    for (let r = 0; r < rows.length; r++) {
+        for (let c = 0; c < cols.length; c++) {
+            let cx = Math.round(W * cols[c]);
+            let cy = Math.round(H * rows[r]);
+            let hasCardText = gridItems.some(function (it) {
+                return Math.abs(it.x - cx) < W * 0.15 && it.y > cy - H * 0.08 && it.y < cy + H * 0.13 && it.text.length >= 2;
+            });
+            if (hasCardText) {
+                cardTargets.push({ x: cx, y: cy, tag: "网格(" + (r + 1) + "," + (c + 1) + ")" });
+            }
+        }
+    }
+
+    // 4) 逐个点击候选课程，跳过「未解锁 / 前置课程」，遇到可学习的立刻点「去学习」
+    let chosenBot = null;
+    for (let i = 0; i < cardTargets.length; i++) {
+        let ct = cardTargets[i];
+        jitterTap(ct.x, ct.y);
+        rsleep(900, 1300);
+        let cImg = grabScreen();
+        if (!cImg) continue;
+        let cItems = [];
+        try {
+            cItems = ocrAll(cImg);
+        } finally {
+            cImg.recycle();
+        }
+        let info = _readV2BottomInfo(cItems);
+        if (info.studyingHit) {
+            _appendLog("该课程已在学习中: " + ct.tag);
+            return true;
+        }
+        if (info.locked) {
+            _appendLog("跳过未解锁课程: " + ct.tag);
+            continue;
+        }
+        if (info.coinShort || (initCoins !== null && info.cost > 0 && initCoins < info.cost)) {
+            _appendLog("课程学费不足(需 " + info.cost + " / 当前 " + initCoins + ")，切换打工赚金币");
+            ensureMainPage();
+            let act = getActivityButton();
+            if (act) { clickNode(act); rsleep(1600, 2200); }
+            return startWork();
+        }
+        if (info.goHit) {
+            chosenBot = info;
+            _appendLog("选中课程 [" + ct.tag + "] 时长=" + info.durMin + "分 学费≈" + info.cost);
+            break;
+        }
+    }
+    if (!chosenBot || !chosenBot.goHit) {
+        setStatus("未找到可用的「去学习」课程");
         ensureMainPage();
         return false;
     }
-    // 实测：如果学园面板底部直接显示「你的金币不足，请打工补充金币」，立刻改去最高优先级打工地点赚钱
-    let lowCoinBtn = descContains("金币不足").findOnce() || descContains("打工补充").findOnce();
-    if (lowCoinBtn) {
-        _appendLog("学园提示金币不足，自动切换至打工赚学费");
-        ensureMainPage();
-        let act = getActivityButton();
-        if (act) { clickNode(act); rsleep(1600, 2200); }
-        return startWork();
-    }
-    // 根据实际学园阶段校验并切换主修科目（防止升高级/进修学院后选错）
-    selectSubjectCard();
-    let durMin = readPanelDurationMin();
-    let goBtn = desc("去上课").findOne(2500);
-    if (!goBtn) {
-        setStatus("未找到「去上课」按钮");
-        ensureMainPage();
-        return false;
-    }
-    clickNode(goBtn);
+
+    jitterTap(chosenBot.goHit.x, chosenBot.goHit.y);
     rsleep(2000, 2800);
     if (handleLowStatPopup()) return false;
     burstEncourage();
-    if (durMin > 0) addTodayStudyMin(durMin);
+    if (chosenBot.durMin > 0) addTodayStudyMin(chosenBot.durMin);
     incStat("classes", 1);
-    setStatus("已开始 " + CONFIG.subject + " 课" + (durMin > 0 ? "(" + durMin + "分)" : ""));
+    setStatus("已开始 " + CONFIG.subject + " 课" + (chosenBot.durMin > 0 ? "(" + chosenBot.durMin + "分)" : ""));
     logDailySummary();
     ensureMainPage();
     return true;
 }
 
-// ===================== 打工 & 冒险 =====================
+function startStudy(knownCoins) {
+    setFloatyVisible(false);
+    try {
+        let v2Items = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            dismissCareerPopup();
+            let snap = grabScreen();
+            let snapItems = [];
+            if (snap) {
+                try { snapItems = ocrAll(snap); } finally { snap.recycle(); }
+            }
+            if (_isSchoolPanelOpen(snapItems)) {
+                if (_isSchoolPanelV2(snapItems)) v2Items = snapItems;
+                break;
+            }
+            if (isMainPage()) {
+                let btn = getActivityButton();
+                if (btn) { clickNode(btn); rsleep(1800, 2500); }
+            }
+            let schoolBtn = desc("study").findOne(2000);
+            if (schoolBtn) {
+                clickNode(schoolBtn);
+            } else {
+                let img = grabScreen();
+                if (img) {
+                    let hit = findOcr(ocrAll(img), "宠物学园");
+                    img.recycle();
+                    if (hit) jitterTap(hit.x, hit.y);
+                }
+            }
+            rsleep(2000, 2800);
+
+            let mapImg = grabScreen();
+            let items = [];
+            if (mapImg) {
+                try { items = ocrAll(mapImg); } finally { mapImg.recycle(); }
+            }
+            if (_isSchoolPanelOpen(items)) {
+                if (_isSchoolPanelV2(items)) v2Items = items;
+                break;
+            }
+            // 顺便从学园地图顶部栏自动校准最新 力量/智力/魅力（仅当数值大于本地累计时更新，零回退风险）
+            try {
+                ["力量", "智力", "魅力"].forEach(function (k) {
+                    for (let j = 0; j < items.length; j++) {
+                        if (items[j].y < H * 0.22) {
+                            let ma = items[j].text.match(new RegExp(k + "\\D{0,2}(\\d{1,5})"));
+                            if (ma) {
+                                let nv = parseInt(ma[1], 10);
+                                if (nv > _getAttr(k)) _setAttr(k, nv);
+                                break;
+                            }
+                        }
+                    }
+                });
+            } catch (e) {}
+
+            // 逐一从高阶到低阶尝试所有学园建筑（锁定图标是图片，OCR 识不出「锁」字；已毕业弹窗关闭后继续试下一所）
+            let order = ["进修学院", "高级学园", "中级学园", "初级学园"];
+            let openedSchool = false;
+            for (let k = 0; k < order.length; k++) {
+                let hit = null;
+                for (let j = 0; j < items.length; j++) {
+                    let tx = items[j].text;
+                    if (tx.indexOf(order[k]) >= 0 && tx.indexOf("锁") < 0 && tx.indexOf("未") < 0 &&
+                        items[j].y > H * 0.18 && items[j].y < H * 0.85) {
+                        hit = items[j];
+                        break;
+                    }
+                }
+                if (!hit) continue;
+                _appendLog("学园地图尝试: " + order[k]);
+                jitterTap(hit.x, hit.y);
+                rsleep(1500, 2100);
+                let afterImg = grabScreen();
+                let afterItems = [];
+                if (afterImg) {
+                    try { afterItems = ocrAll(afterImg); } finally { afterImg.recycle(); }
+                }
+                if (_isSchoolPanelOpen(afterItems)) {
+                    _appendLog("成功打开学园: " + order[k]);
+                    if (_isSchoolPanelV2(afterItems)) v2Items = afterItems;
+                    openedSchool = true;
+                    break;
+                }
+                if (desc("去找同学玩").exists() || findOcr(afterItems, "去找同学玩")) {
+                    _appendLog(order[k] + " 已毕业，关闭弹窗并继续查找下一所");
+                    if (!closeSmallPopup()) { back(); rsleep(700, 1000); }
+                    continue;
+                }
+                if (desc("关闭").exists()) closeSmallPopup();
+            }
+            if (openedSchool) break;
+            _appendLog("进入学园第 " + attempt + " 次未见到课程面板，重试");
+        }
+
+        // 新版 v2 学园课程页（三页签 + 职业课程优先）
+        if (v2Items) {
+            return _startStudyV2(v2Items, knownCoins !== undefined ? knownCoins : null);
+        }
+
+        // 旧版 v1 兜底兼容
+        if (desc("去找同学玩").exists()) {
+            closeSmallPopup();
+            setStatus("当前学园已毕业，暂未找到下一所可入学园");
+            ensureMainPage();
+            return false;
+        }
+        let lowCoinBtn = descContains("金币不足").findOnce() || descContains("打工补充").findOnce();
+        if (lowCoinBtn) {
+            _appendLog("学园提示金币不足，自动切换至打工赚学费");
+            ensureMainPage();
+            let act = getActivityButton();
+            if (act) { clickNode(act); rsleep(1600, 2200); }
+            return startWork();
+        }
+        selectSubjectCard();
+        let durMin = readPanelDurationMin();
+        let goBtn = desc("去上课").findOne(2500);
+        if (!goBtn) {
+            setStatus("未找到「去学习/去上课」按钮");
+            ensureMainPage();
+            return false;
+        }
+        clickNode(goBtn);
+        rsleep(2000, 2800);
+        if (handleLowStatPopup()) return false;
+        burstEncourage();
+        if (durMin > 0) addTodayStudyMin(durMin);
+        incStat("classes", 1);
+        setStatus("已开始 " + CONFIG.subject + " 课" + (durMin > 0 ? "(" + durMin + "分)" : ""));
+        logDailySummary();
+        ensureMainPage();
+        return true;
+    } finally {
+        setFloatyVisible(true);
+    }
+}
+
+// ===================== 打工 & 冒险（v2.0.0 全面适配 2×2 工作委托 + 免费刷新 + 最高金币挑选） =====================
+function _isWorkPanelV2(items) {
+    return Boolean(findOcr(items, "工作委托") || findOcr(items, "开始打工"));
+}
+
+function _startWorkV2(chosen) {
+    let img = grabScreen();
+    if (!img) return false;
+    let items = [];
+    try { items = ocrAll(img); } finally { img.recycle(); }
+
+    // 1) 若遇到一次性引导「跳过」按钮，先点掉
+    let skipHit = findOcr(items.filter(function (it) { return it.y < H * 0.16 && it.x > W * 0.72; }), "跳过");
+    if (skipHit) {
+        jitterTap(skipHit.x, skipHit.y);
+        rsleep(1000, 1400);
+        let sImg = grabScreen();
+        if (sImg) { try { items = ocrAll(sImg); } finally { sImg.recycle(); } }
+    }
+
+    // 2) 自动白嫖「今日可免费刷新一次」（严格校验含「免费」，严禁点刷新券「+」或「雇佣+」）
+    if (CONFIG.useFreeWorkRefresh) {
+        let refreshRow = items.filter(function (it) { return it.y >= H * 0.27 && it.y <= H * 0.39; });
+        let freeRef = findOcr(refreshRow, "免费刷新");
+        if (freeRef) {
+            jitterTap(Math.min(Math.round(W * 0.90), freeRef.x + Math.round(W * 0.12)), freeRef.y);
+            rsleep(1400, 2000);
+            _appendLog("v2 打工: 已使用今日免费刷新");
+            let rImg = grabScreen();
+            if (rImg) { try { items = ocrAll(rImg); } finally { rImg.recycle(); } }
+        }
+    }
+
+    // 3) 扫描 2×2 委托网格（y: 0.36~0.79H），提取每张卡片下方的金币数，选最高金币委托（如「整理兵器库 1360」）
+    let gridItems = items.filter(function (it) { return it.y >= H * 0.36 && it.y <= H * 0.79; });
+    let bestQuad = { x: Math.round(W * 0.28), y: Math.round(H * 0.45), coins: -1 };
+    let quadCenters = [
+        [0.28, 0.45], [0.73, 0.45],
+        [0.28, 0.65], [0.73, 0.65],
+    ];
+    for (let i = 0; i < gridItems.length; i++) {
+        let it = gridItems[i];
+        // 排除角标数字或标题，只匹配纯金币数字（>= 20 且 <= 20000）
+        let t = it.text.replace(/[,，]/g, "");
+        let m = t.match(/(\d{2,5})$/);
+        if (!m) continue;
+        if (t.indexOf("/") >= 0 || t.indexOf("分") >= 0 || t.indexOf("时") >= 0 || t.indexOf("券") >= 0) continue;
+        let val = parseInt(m[1], 10);
+        if (val < 20 || val > 20000) continue;
+        let col = it.x < W * 0.5 ? 0 : 1;
+        let row = it.y < H * 0.60 ? 0 : 1;
+        if (val > bestQuad.coins) {
+            let qc = quadCenters[row * 2 + col];
+            bestQuad = { x: Math.round(W * qc[0]), y: Math.round(H * qc[1]), coins: val };
+        }
+    }
+    if (bestQuad.coins > 0) {
+        jitterTap(bestQuad.x, bestQuad.y);
+        rsleep(900, 1300);
+        _appendLog("v2 打工: 已选最高金币委托 (≈+" + bestQuad.coins + " 金币)");
+    }
+
+    // 4) 点底部「开始打工」按钮
+    let fImg = grabScreen();
+    let fItems = [];
+    if (fImg) { try { fItems = ocrAll(fImg); } finally { fImg.recycle(); } }
+    let startHit = findOcr(fItems.filter(function (it) { return it.y >= H * 0.78; }), "开始打工");
+    if (!startHit) {
+        setStatus("未找到「开始打工」按钮");
+        ensureMainPage();
+        return false;
+    }
+    let durMin = 0;
+    let botJoined = fItems.filter(function (it) { return it.y >= H * 0.72; }).map(function (it) { return it.text; }).join(" ");
+    let mm = botJoined.match(/(\d+)分钟/);
+    if (mm) durMin = parseInt(mm[1], 10);
+    jitterTap(startHit.x, startHit.y);
+    rsleep(2000, 2800);
+    if (handleLowStatPopup()) return false;
+    burstEncourage();
+    incStat("works", 1);
+    setStatus("已开始打工(" + (chosen || "小镇") + (durMin > 0 ? "·" + durMin + "分" : "") + (bestQuad.coins > 0 ? "·+" + bestQuad.coins + "币" : "") + ")");
+    logDailySummary();
+    ensureMainPage();
+    return true;
+}
+
 function selectWorkDuration() {
     let idx = CONFIG.workDuration === "10分钟" ? 0 : (CONFIG.workDuration === "2小时" ? 2 : 1);
     let xPct = idx === 0 ? 0.22 : (idx === 1 ? 0.56 : 0.86);
@@ -1469,8 +1928,8 @@ function _panelMatchesPlace(placeName) {
     let img = grabScreen();
     if (!img) return false;
     try {
-        // 放宽至 0.15~0.80H，覆盖各种屏幕比例下的打工面板标题
-        let items = ocrRegion(img, 0.0, 0.15, 1.0, 0.80, 1);
+        // 放宽至 0.12~0.80H，覆盖各种屏幕比例下的打工面板标题
+        let items = ocrRegion(img, 0.0, 0.12, 1.0, 0.80, 1);
         return Boolean(findOcr(items, placeName));
     } finally {
         img.recycle();
@@ -1486,74 +1945,100 @@ function _exitWorkPanel() {
 function startWork() {
     let candidates = getWorkCandidates();
     let chosen = null;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-        dismissCareerPopup();
-        // 先检查是否已打开某个打工面板
-        if (desc("去打工").exists()) {
-            // 如果当前面板就是最高优先级地点，直接用；否则退回小镇地图挑最高已解锁地点
-            if (_panelMatchesPlace(candidates[0])) {
-                chosen = candidates[0];
-                break;
+    let isV2 = false;
+    setFloatyVisible(false);
+    try {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            dismissCareerPopup();
+            let curImg = grabScreen();
+            let curItems = [];
+            if (curImg) { try { curItems = ocrAll(curImg); } finally { curImg.recycle(); } }
+            // 先检查是否已打开某个打工面板（兼容 v1/v2）
+            if (desc("去打工").exists() || _isWorkPanelV2(curItems)) {
+                if (_panelMatchesPlace(candidates[0])) {
+                    chosen = candidates[0];
+                    isV2 = _isWorkPanelV2(curItems);
+                    break;
+                }
+                _appendLog("当前打工面板不是首选 " + candidates[0] + "，退回小镇按优先级选地点");
+                _exitWorkPanel();
             }
-            _appendLog("当前打工面板不是首选 " + candidates[0] + "，退回小镇按优先级选地点");
-            _exitWorkPanel();
-        }
-        if (isMainPage()) {
-            let btn = getActivityButton();
-            if (btn) { clickNode(btn); rsleep(1800, 2500); }
-        }
-        let townBtn = desc("work").findOne(2000);
-        if (townBtn) { clickNode(townBtn); rsleep(2000, 2800); }
-        if (desc("去打工").exists()) {
-            if (_panelMatchesPlace(candidates[0])) {
-                chosen = candidates[0];
-                break;
+            if (isMainPage()) {
+                let btn = getActivityButton();
+                if (btn) { clickNode(btn); rsleep(1800, 2500); }
             }
-            _exitWorkPanel();
-        }
-        // 在小镇地图上按优先级依次尝试（隐藏职业 > 进阶职业 > 基础兜底）
-        let img = grabScreen();
-        let allItems = [];
-        if (img) {
-            allItems = ocrAll(img);
-            img.recycle();
-        }
-        for (let i = 0; i < candidates.length; i++) {
-            let name = candidates[i];
-            let hit = findOcr(allItems, name);
-            if (!hit) continue;
-            _appendLog("小镇地图尝试最高优先级地点: " + name);
-            jitterTap(hit.x, hit.y);
-            rsleep(1800, 2500);
-            // 只要点完真正出现了「去打工」按钮，即说明该地点已解锁且面板已打开（防止花体字标题 OCR 漏识误退）
-            if (desc("去打工").exists()) {
-                chosen = name;
-                _appendLog("成功进入打工地点: " + name);
-                break;
+            let townBtn = desc("work").findOne(2000);
+            if (townBtn) {
+                clickNode(townBtn);
+            } else {
+                let oImg = grabScreen();
+                if (oImg) {
+                    let th = findOcr(ocrAll(oImg), "职业小镇");
+                    oImg.recycle();
+                    if (th) jitterTap(th.x, th.y);
+                }
             }
-            _appendLog(name + " 暂未解锁或未打开打工面板，尝试下一备选");
-            if (desc("关闭").exists()) closeSmallPopup();
-            else if (desc("返回").exists()) _exitWorkPanel();
+            rsleep(2000, 2800);
+            let mImg = grabScreen();
+            let allItems = [];
+            if (mImg) { try { allItems = ocrAll(mImg); } finally { mImg.recycle(); } }
+            if (desc("去打工").exists() || _isWorkPanelV2(allItems)) {
+                if (_panelMatchesPlace(candidates[0])) {
+                    chosen = candidates[0];
+                    isV2 = _isWorkPanelV2(allItems);
+                    break;
+                }
+                _exitWorkPanel();
+                let mImg2 = grabScreen();
+                if (mImg2) { try { allItems = ocrAll(mImg2); } finally { mImg2.recycle(); } }
+            }
+            // 在小镇地图上按优先级依次尝试（隐藏职业 > 进阶职业 > 基础兜底）
+            for (let i = 0; i < candidates.length; i++) {
+                let name = candidates[i];
+                let hit = findOcr(allItems, name);
+                if (!hit) continue;
+                _appendLog("小镇地图尝试最高优先级地点: " + name);
+                jitterTap(hit.x, hit.y);
+                rsleep(1800, 2500);
+                let aImg = grabScreen();
+                let aItems = [];
+                if (aImg) { try { aItems = ocrAll(aImg); } finally { aImg.recycle(); } }
+                if (desc("去打工").exists() || _isWorkPanelV2(aItems)) {
+                    chosen = name;
+                    isV2 = _isWorkPanelV2(aItems);
+                    _appendLog("成功进入打工地点: " + name + (isV2 ? " (v2)" : ""));
+                    break;
+                }
+                _appendLog(name + " 暂未解锁或未打开打工面板，尝试下一备选");
+                if (desc("关闭").exists()) closeSmallPopup();
+                else if (desc("返回").exists()) _exitWorkPanel();
+            }
+            if (chosen) break;
+            _appendLog("进入小镇第 " + attempt + " 次未选中可用地点，重试");
         }
-        if (chosen && desc("去打工").exists()) break;
-        _appendLog("进入小镇第 " + attempt + " 次未选中可用地点，重试");
-    }
-    let goBtn = desc("去打工").findOne(2500);
-    if (!goBtn) {
-        setStatus("未找到「去打工」按钮");
+        if (isV2) {
+            return _startWorkV2(chosen);
+        }
+        // 旧版 v1 兜底兼容
+        let goBtn = desc("去打工").findOne(2500);
+        if (!goBtn) {
+            setStatus("未找到「开始打工/去打工」按钮");
+            ensureMainPage();
+            return false;
+        }
+        selectWorkDuration();
+        clickNode(goBtn);
+        rsleep(2000, 2800);
+        if (handleLowStatPopup()) return false;
+        burstEncourage();
+        incStat("works", 1);
+        setStatus("已开始打工(" + (chosen || "默认") + "·" + CONFIG.workDuration + ")");
+        logDailySummary();
         ensureMainPage();
-        return false;
+        return true;
+    } finally {
+        setFloatyVisible(true);
     }
-    selectWorkDuration();
-    clickNode(goBtn);
-    rsleep(2000, 2800);
-    if (handleLowStatPopup()) return false;
-    burstEncourage();
-    incStat("works", 1);
-    setStatus("已开始打工(" + (chosen || "默认") + "·" + CONFIG.workDuration + ")");
-    logDailySummary();
-    ensureMainPage();
-    return true;
 }
 
 function startAdventure() {
@@ -1611,6 +2096,7 @@ function createFloaty() {
         });
         floatyWin.cls.click(function () {
             running = false;
+            cancelActiveAlarm();
             releaseCpuWakeLock();
             toast("QQ宠物托管已停止");
             floatyWin.close();
@@ -1642,7 +2128,7 @@ function ensureCaptureReady() {
 function main() {
     auto.waitFor();
     files.write(LOG_FILE, "");
-    _appendLog("启动 QQ宠物独立托管 (" + W + "x" + H + ")");
+    _appendLog("启动 QQ宠物独立托管 v" + CONFIG.version + " (" + W + "x" + H + ")");
     if (!ensureCaptureReady()) {
         toast("请在 AutoJs6 前台运行并允许截图权限！");
         _appendLog("FATAL: 截图权限获取失败");
@@ -1650,7 +2136,10 @@ function main() {
     }
     createFloaty();
     acquireCpuWakeLock();
-    events.on("exit", releaseCpuWakeLock);
+    events.on("exit", function () {
+        cancelActiveAlarm();
+        releaseCpuWakeLock();
+    });
     initOcr();
     try { syncAttrsFromCareerIfNeeded(false); } catch (e) {}
     setStatus("就绪 (" + activeOcrMode + ")");
@@ -1737,7 +2226,7 @@ function main() {
             } else {
                 let btn = getActivityButton();
                 if (btn) { clickNode(btn); rsleep(1800, 2400); }
-                if (startStudy()) { rsleep(3500, 5000); continue; }
+                if (startStudy(coins)) { rsleep(3500, 5000); continue; }
             }
         } catch (e) {
             _appendLog("本轮异常: " + e);
