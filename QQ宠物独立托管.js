@@ -25,11 +25,23 @@
 
 // ===================== 用户可调配置 =====================
 const CONFIG = {
-    version: "2.0.0",
+    version: "2.4.0",
     subject: "力量",             // 主修科目："力量" | "智力" | "魅力"
+    moodThreshold: 90,           // 上课前心情必须 >= 此值，不足则先抚摸/「附近走走」冒险补心情（绝不上低心情课）
+    enableSelfPet: true,         // 心情不足时先免费抚摸自己宠物（每日上限 10 次，零社交）
+    autoUseItems: true,          // 自动使用库存活动道具（高钙奶/酸奶/时间沙漏/+500金币）
+    skipItemsWhenFatigued: true, // 疲劳期禁用 +500金币 与时间沙漏（避免浪费在 10% 收益阶段）
+    useAttrBoostWhenFatigued: true, // 高钙奶/酸奶加固定 +1 力量，疲劳期也照用，全力拉满力量增速！
+    useAttrBoostOnStudy: true,   // 学习时自动用高钙奶/酸奶（+1属性）
+    maxAttrBoostPerClass: 5,     // 单节课最多消耗属性加成道具数量
+    useCoinBoostOnWork: true,    // 高收益非疲劳打工（>=45分钟）时自动用 +500金币 道具
+    maxCoinBoostPerWork: 1,      // 单次打工最多消耗 +500金币 道具数量
+    useHourglass: true,          // 非疲劳高收益窗口自动用时间沙漏（-1分钟）加速，多塞满速课
+    maxHourglassPerActivity: 10, // 单次活动最多消耗沙漏数量（避免一次性烧光库存）
     preferJobCourse: true,       // v2 学园优先挑隐藏/进阶职业徽章课程（如力量型「武术家」+43）
     useFreeWorkRefresh: true,    // v2 职业小镇看到「今日可免费刷新一次」自动免费刷新（绝不花券或雇佣）
-    coinThreshold: 100,          // 金币低于此值（连续 3 次复读确认）才去打工
+    coinThreshold: 100,          // 硬底线：任何时候金币 < 此值（连课都付不起）必打工
+    coinReserveTarget: 800,      // 最优解储备金：趁「非疲劳 100% 满收益」金币 < 800 先打工攒够学费（1单+1360顶疲劳10单！），疲劳期绝不浪费4h打工
     energyThreshold: 75,         // 体力低于此值开始喂食
     energyTarget: 90,            // 喂食到 >= 此值停止
     cleanThreshold: 75,          // 清洁低于此值开始洗澡
@@ -53,6 +65,7 @@ const CONFIG = {
     wakeBufferSec: 12,           // 活动结束倒计时额外缓冲秒数
     maxSleepMin: 60,             // 单次息屏深睡上限（分钟；<=60m 的课/打工一次睡到结束）
     useAlarmClock: true,         // 优先使用 AlarmManager.setAlarmClock 穿透鸿蒙休眠/Doze 准点唤醒
+    autoScreenOff: true,         // 任务执行完进入等待后立刻主动熄屏省电，等到下次闹钟再亮屏（免 Root 无障碍锁屏）
     maxFeedSteps: 8,             // 单次喂食最多点击次数
     maxScrubRounds: 18,          // 单次洗澡最多搓洗回合
     checkModeOnly: false,        // 设为 true 时只执行一轮自检并退出
@@ -78,8 +91,11 @@ let activeOcrMode = "auto";
 let cpuWakeLock = null;
 let activeAlarmPi = null;
 let activeAlarmReceiver = null;
-const ALARM_ACTION = "com.qqpet.mobile.ALARM_WAKE";
-const ALARM_REQ_CODE = 260126;
+const MY_ENGINE_ID = (function () {
+    try { return Number(engines.myEngine().id) || 1; } catch (e) { return Math.floor(Math.random() * 9000) + 1; }
+})();
+const ALARM_REQ_CODE = 260000 + (Math.abs(MY_ENGINE_ID) % 9000) * 2;
+const ALARM_ACTION = "com.qqpet.mobile.ALARM_WAKE_" + ALARM_REQ_CODE;
 
 // 不同主修属性对应的官方职业小镇打工优先级（隐藏职业 > 进阶职业 > 基础兜底，数据核自 fivepet.cn）
 const WORK_PRIORITY_BY_SUBJECT = {
@@ -642,7 +658,15 @@ function sleepSmart(waitSec, label) {
         mode = "Fallback";
     }
 
-    setStatus(label + " → " + formatClock(targetTs) + " 唤醒(" + mode + ")");
+    let shortClock = formatClock(targetTs).slice(0, 5);
+    let shortLabel = label.replace("中(剩", " ").replace(")", "");
+    setStatus(shortLabel + "→" + shortClock);
+    _appendLog(label + " → " + formatClock(targetTs) + " 唤醒(" + mode + ")");
+    // 任务已全部执行完且已登记精确闹钟，立刻主动熄屏省电（不傻等系统超时）
+    if (running && !paused && CONFIG.autoScreenOff) {
+        sleep(800);
+        turnOffScreen();
+    }
     try {
         while (running) {
             if (paused) {
@@ -676,15 +700,74 @@ function sleepSmart(waitSec, label) {
     }
 }
 
-// ===================== 屏幕唤醒 & 截屏 OCR =====================
-function wakeAndUnlock() {
-    if (!device.isScreenOn()) {
-        device.wakeUp();
-        sleep(650);
-        swipe(Math.round(W * 0.5), Math.round(H * 0.82), Math.round(W * 0.5), Math.round(H * 0.22), 320);
-        sleep(900);
-        _appendLog("已自动唤醒并上滑解锁");
+// ===================== 屏幕熄灭 / 唤醒 & 截屏 OCR =====================
+function turnOffScreen() {
+    if (!CONFIG.autoScreenOff) return false;
+    try {
+        if (!device.isScreenOn()) return true;
+    } catch (e) {}
+    // 方式 1：Android 9+ / HarmonyOS 4+ 无障碍全局锁屏（GLOBAL_ACTION_LOCK_SCREEN = 8，免 Root）
+    try {
+        let svc = (typeof auto !== "undefined" && auto.service) ? auto.service : null;
+        if (!svc && typeof runtime !== "undefined" && runtime.accessibilityBridge) {
+            svc = runtime.accessibilityBridge.getService();
+        }
+        if (svc && android.os.Build.VERSION.SDK_INT >= 28) {
+            let action = android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN || 8;
+            if (svc.performGlobalAction(action)) {
+                _appendLog("任务已完成，已自动熄屏省电（等待下次闹钟唤醒）");
+                return true;
+            }
+        }
+    } catch (e) {
+        _appendLog("无障碍熄屏异常: " + e);
     }
+    // 方式 2：兜底（若环境支持 device.lockScreen / Root）
+    try {
+        if (typeof device.lockScreen === "function" && device.lockScreen()) {
+            _appendLog("任务已完成，已自动熄屏省电（device.lockScreen）");
+            return true;
+        }
+    } catch (e) {}
+    _appendLog("自动熄屏未成功，将依赖系统自动息屏超时");
+    return false;
+}
+
+function isScreenInteractiveAndUnlocked() {
+    try {
+        let pm = context.getSystemService(android.content.Context.POWER_SERVICE);
+        let km = context.getSystemService(android.content.Context.KEYGUARD_SERVICE);
+        let interactive = pm.isInteractive ? pm.isInteractive() : device.isScreenOn();
+        let locked = km.isKeyguardLocked ? km.isKeyguardLocked() : false;
+        return Boolean(interactive && !locked);
+    } catch (e) {
+        return device.isScreenOn();
+    }
+}
+
+function wakeAndUnlock() {
+    if (isScreenInteractiveAndUnlocked()) return true;
+    let km = null;
+    try { km = context.getSystemService(android.content.Context.KEYGUARD_SERVICE); } catch (e) {}
+    for (let i = 1; i <= 4; i++) {
+        try { device.wakeUp(); } catch (e) {}
+        // 实测 HarmonyOS 4.2 从 AOD/Dozing 退出到锁屏界面需 ~1.2s，过早滑动会滑空卡死在锁屏
+        sleep(1300);
+        let locked = false;
+        try { locked = km && km.isKeyguardLocked ? km.isKeyguardLocked() : false; } catch (e) {}
+        if (!locked && isScreenInteractiveAndUnlocked()) {
+            _appendLog("已自动唤醒并解锁 (第 " + i + " 次)");
+            return true;
+        }
+        swipe(Math.round(W * 0.5), Math.round(H * 0.84), Math.round(W * 0.5), Math.round(H * 0.18), 360);
+        sleep(1100);
+        if (isScreenInteractiveAndUnlocked()) {
+            _appendLog("已自动唤醒并上滑解锁 (第 " + i + " 次)");
+            return true;
+        }
+    }
+    _appendLog("警告: 自动唤醒解锁尝试 4 次后仍处于锁屏/AOD 状态");
+    return false;
 }
 
 function grabScreen() {
@@ -1103,6 +1186,12 @@ function doFeed() {
             ensureStatusExpanded();
             let st = readStatus();
             let eVal = st["体力"];
+            // 防 PP-OCRv5 偶发丢末位 0（例如 100 误识为 10）
+            if (eVal !== undefined && eVal <= 15 && (prevEnergy === null || prevEnergy >= 50)) {
+                rsleep(400, 600);
+                let st2 = readStatus();
+                if (st2["体力"] !== undefined && st2["体力"] > eVal) eVal = st2["体力"];
+            }
             _appendLog("喂食第 " + i + " 次后体力=" + eVal);
             if (eVal !== undefined && eVal >= CONFIG.energyTarget) {
                 setStatus("体力已补到 " + eVal);
@@ -1390,6 +1479,137 @@ function scanFriendBags() {
         setFloatyVisible(true);
     }
     return bagsFound;
+}
+
+// ===================== 自动使用活动道具 & 疲劳检测（v2.4.0） =====================
+function markFatiguedToday() { STORE.put("fatigued_day_" + todayKey(), true); }
+function isFatiguedToday() {
+    if (STORE.get("fatigued_day_" + todayKey(), false)) return true;
+    return getTodayStudyMin() >= 480; // 官方 8 小时疲劳线兜底判断
+}
+function _isFatiguedOnActiveScreen(items) {
+    let bot = items.filter(function (it) { return it.y >= H * 0.84 && it.x <= W * 0.78; });
+    let f = Boolean(findOcr(bot, "疲劳"));
+    if (f) markFatiguedToday();
+    return f;
+}
+
+function _readItemSlotCount(slotIdx) {
+    // 实测 v2 进行中界面 3 个道具槽位于 y: 0.73~0.83H，徽章数字在右下角
+    let ranges = [
+        [0.25, 0.76, 0.39, 0.82], // 槽 1: -1分钟 时间沙漏
+        [0.42, 0.76, 0.56, 0.82], // 槽 2: +1属性 高钙奶 / +500金币
+        [0.59, 0.76, 0.73, 0.82], // 槽 3: +1属性 酸奶 / +500金币
+    ];
+    let r = ranges[slotIdx];
+    let img = grabScreen();
+    if (!img) return 0;
+    try {
+        let its = ocrRegion(img, r[0], r[1], r[2], r[3], 2);
+        for (let i = 0; i < its.length; i++) {
+            let m = its[i].text.match(/(\d{1,4})/);
+            if (m) return parseInt(m[1], 10);
+        }
+        return 0;
+    } finally {
+        img.recycle();
+    }
+}
+
+function _dismissBadItemPopup() {
+    // 若误弹出购买/广告/获取窗口，立刻关闭返回，绝不消费金币或看广告
+    let bad = findFirstDesc(["去获取", "购买", "看视频", "立即购买"], 200);
+    if (bad || textContains("观看视频").exists() || textContains("不足").exists()) {
+        back();
+        rsleep(600, 900);
+        return true;
+    }
+    return false;
+}
+
+function _useItemSlot(slotIdx, label, maxUses) {
+    let slotXs = [0.320, 0.485, 0.650];
+    let tapX = Math.round(W * slotXs[slotIdx]);
+    let tapY = Math.round(H * 0.775);
+    let used = 0;
+    let stall = 0;
+    let cur = _readItemSlotCount(slotIdx);
+    if (cur <= 0) return 0;
+
+    while (running && !paused && used < maxUses && cur > 0) {
+        jitterTap(tapX, tapY);
+        rsleep(750, 1050);
+        if (_dismissBadItemPopup()) {
+            _appendLog("道具[" + label + "]弹出购买/视频提示，已自动退出");
+            break;
+        }
+        // 若弹出确认框（「使用」/「确定」），点一次确认
+        let confirm = findFirstDesc(["使用", "确定"], 200);
+        if (confirm && confirm.bounds().width() > 40) {
+            clickNode(confirm);
+            rsleep(650, 950);
+        }
+        let next = _readItemSlotCount(slotIdx);
+        if (next < cur) {
+            used += (cur - next);
+            cur = next;
+            stall = 0;
+        } else {
+            stall++;
+            if (stall >= 2) {
+                _appendLog("道具[" + label + "]连续 2 次数量未减少(" + cur + ")，停止使用");
+                break;
+            }
+        }
+    }
+    if (used > 0) _appendLog("已自动使用道具: " + label + " ×" + used + " (剩余 " + cur + ")");
+    return used;
+}
+
+function useBoostItems(activityType, durMin) {
+    if (!CONFIG.autoUseItems) return;
+    let img = grabScreen();
+    if (!img) return;
+    let items = [];
+    try { items = ocrAll(img); } finally { img.recycle(); }
+    // 确认确实处于 v2 进行中界面（有「道具」栏与「召回」）
+    if (!findOcr(items, "召回") || !findOcr(items.filter(function (it) { return it.y >= H * 0.70; }), "道具")) {
+        return;
+    }
+    let fatigued = _isFatiguedOnActiveScreen(items);
+    if (fatigued) {
+        _appendLog("检测到「疲劳」状态（学分/金币/工分仅剩 10%，力量仍约 88% 增速！）");
+    }
+
+    if (activityType === "study") {
+        // 1) 高钙奶/酸奶（固定 +1 力量）：无论是否疲劳都用，全力拉满力量增速！
+        let allowAttr = !fatigued || CONFIG.useAttrBoostWhenFatigued || !CONFIG.skipItemsWhenFatigued;
+        if (allowAttr && CONFIG.useAttrBoostOnStudy && CONFIG.maxAttrBoostPerClass > 0) {
+            let left = CONFIG.maxAttrBoostPerClass;
+            let u2 = _useItemSlot(1, "高钙奶(+1属性)", left);
+            left -= u2;
+            if (left > 0) _useItemSlot(2, "酸奶(+1属性)", left);
+        }
+        // 2) 时间沙漏（-1分钟）：仅在「非疲劳」高收益窗口使用，多塞满速(+43/学分+50)课程！
+        if ((!fatigued || !CONFIG.skipItemsWhenFatigued) && CONFIG.useHourglass && CONFIG.maxHourglassPerActivity > 0 && (!durMin || durMin >= 20)) {
+            _useItemSlot(0, "时间沙漏(-1分钟)", CONFIG.maxHourglassPerActivity);
+        }
+    } else if (activityType === "work") {
+        if (fatigued && CONFIG.skipItemsWhenFatigued) {
+            _appendLog("疲劳期打工收益仅 10%，已锁住 +500金币 与时间沙漏不浪费");
+            return;
+        }
+        // 打工优先：仅对 >= 45 分钟高价值非疲劳委托用 +500 金币道具
+        if (CONFIG.useCoinBoostOnWork && CONFIG.maxCoinBoostPerWork > 0 && (!durMin || durMin >= 45)) {
+            let left = CONFIG.maxCoinBoostPerWork;
+            let u2 = _useItemSlot(1, "咖啡(+500金币)", left);
+            left -= u2;
+            if (left > 0) _useItemSlot(2, "奶茶(+500金币)", left);
+        }
+        if (CONFIG.useHourglass && CONFIG.maxHourglassPerActivity > 0 && durMin >= 45) {
+            _useItemSlot(0, "时间沙漏(-1分钟)", Math.min(CONFIG.maxHourglassPerActivity, 10));
+        }
+    }
 }
 
 // ===================== 学习/打工顺手鼓励宠物 =====================
@@ -1682,6 +1902,7 @@ function _startStudyV2(items, initCoins) {
     jitterTap(chosenBot.goHit.x, chosenBot.goHit.y);
     rsleep(2000, 2800);
     if (handleLowStatPopup()) return false;
+    try { useBoostItems("study", chosenBot.durMin); } catch (e) { _appendLog("学习道具异常: " + e); }
     burstEncourage();
     if (chosenBot.durMin > 0) addTodayStudyMin(chosenBot.durMin);
     incStat("classes", 1);
@@ -1863,8 +2084,19 @@ function _startWorkV2(chosen) {
         }
     }
 
-    // 3) 扫描 2×2 委托网格（y: 0.36~0.79H），提取每张卡片下方的金币数，选最高金币委托（如「整理兵器库 1360」）
-    let gridItems = items.filter(function (it) { return it.y >= H * 0.36 && it.y <= H * 0.79; });
+    // 3) 扫描 2×2 委托网格（y: 0.36~0.79H，1.5x 放大防 1360 丢末位 0 变 136），选最高金币委托
+    let gImg = grabScreen();
+    let gridItems = [];
+    if (gImg) {
+        try {
+            gridItems = ocrRegion(gImg, 0.0, 0.36, 1.0, 0.79, 1.5);
+        } finally {
+            gImg.recycle();
+        }
+    }
+    if (!gridItems.length) {
+        gridItems = items.filter(function (it) { return it.y >= H * 0.36 && it.y <= H * 0.79; });
+    }
     let bestQuad = { x: Math.round(W * 0.28), y: Math.round(H * 0.45), coins: -1 };
     let quadCenters = [
         [0.28, 0.45], [0.73, 0.45],
@@ -1909,6 +2141,7 @@ function _startWorkV2(chosen) {
     jitterTap(startHit.x, startHit.y);
     rsleep(2000, 2800);
     if (handleLowStatPopup()) return false;
+    try { useBoostItems("work", durMin); } catch (e) { _appendLog("打工道具异常: " + e); }
     burstEncourage();
     incStat("works", 1);
     setStatus("已开始打工(" + (chosen || "小镇") + (durMin > 0 ? "·" + durMin + "分" : "") + (bestQuad.coins > 0 ? "·+" + bestQuad.coins + "币" : "") + ")");
@@ -2041,38 +2274,113 @@ function startWork() {
     }
 }
 
-function startAdventure() {
-    if (!CONFIG.enableAdventure) return false;
-    if (isMainPage()) {
-        let btn = getActivityButton();
-        if (btn) { clickNode(btn); rsleep(1800, 2500); }
-    }
-    let advBtn = desc("adventure").findOne(2000);
-    if (advBtn) {
-        clickNode(advBtn);
-    } else {
-        let img = grabScreen();
-        if (img) {
-            let hit = findOcr(ocrAll(img), "冒险");
-            img.recycle();
-            if (hit) jitterTap(hit.x, hit.y);
+function startAdventure(preferMode) {
+    if (!CONFIG.enableAdventure && !preferMode) return false;
+    setFloatyVisible(false);
+    try {
+        if (isMainPage()) {
+            let btn = getActivityButton();
+            if (btn) { clickNode(btn); rsleep(1800, 2500); }
         }
-    }
-    rsleep(2000, 2800);
-    let goBtn = findFirstDesc(["出发", "开始"], 2500);
-    if (!goBtn) {
-        setStatus("未找到冒险「出发」按钮");
+        let advBtn = desc("adventure").findOne(2000);
+        if (advBtn) {
+            clickNode(advBtn);
+        } else {
+            let img = grabScreen();
+            if (img) {
+                let hit = findOcr(ocrAll(img), "冒险");
+                img.recycle();
+                if (hit) jitterTap(hit.x, hit.y);
+            }
+        }
+        rsleep(2000, 2800);
+        // 若指定了冒险路线（如补心情优先选「附近走走」45秒快冒险），点选对应卡片
+        if (preferMode) {
+            let mImg = grabScreen();
+            if (mImg) {
+                let mItems = ocrRegion(mImg, 0.0, 0.45, 1.0, 0.78, 1);
+                mImg.recycle();
+                let mHit = findOcr(mItems, preferMode);
+                if (mHit) {
+                    jitterTap(mHit.x, mHit.y);
+                    rsleep(700, 1000);
+                    _appendLog("冒险已选路线: " + preferMode);
+                }
+            }
+        }
+        let goBtn = findFirstDesc(["出发", "开始"], 2500);
+        if (!goBtn) {
+            let bImg = grabScreen();
+            let bHit = null;
+            if (bImg) {
+                bHit = findOcr(ocrRegion(bImg, 0.1, 0.80, 0.9, 0.97, 1), "出发");
+                bImg.recycle();
+            }
+            if (bHit) {
+                jitterTap(bHit.x, bHit.y);
+            } else {
+                setStatus("未找到冒险「出发」按钮");
+                ensureMainPage();
+                return false;
+            }
+        } else {
+            clickNode(goBtn);
+        }
+        rsleep(2000, 2800);
+        if (handleLowStatPopup()) return false;
+        incStat("advs", 1);
+        setStatus("已开始冒险" + (preferMode ? "(" + preferMode + ")" : ""));
+        logDailySummary();
         ensureMainPage();
-        return false;
+        return true;
+    } finally {
+        setFloatyVisible(true);
     }
-    clickNode(goBtn);
-    rsleep(2000, 2800);
-    if (handleLowStatPopup()) return false;
-    incStat("advs", 1);
-    setStatus("已开始冒险");
-    logDailySummary();
-    ensureMainPage();
-    return true;
+}
+
+// ===================== 上课前心情检查（<90 严禁上课，先免费自抚摸，再「附近走走」冒险） =====================
+function getTodaySelfPetCount() { return STORE.get("self_pet_" + todayKey(), 0); }
+function incTodaySelfPetCount() { STORE.put("self_pet_" + todayKey(), getTodaySelfPetCount() + 1); }
+
+function readMoodOnce() {
+    if (!ensureMainPage()) return null;
+    if (!ensureStatusExpanded()) return null;
+    let st = readStatus();
+    collapseStatusPanel();
+    return st["心情"] !== undefined ? st["心情"] : null;
+}
+
+function boostMoodBySelfPet(curMood) {
+    if (!CONFIG.enableSelfPet) return curMood;
+    let used = getTodaySelfPetCount();
+    if (used >= 10) return curMood;
+    if (!ensureMainPage()) return curMood;
+    setFloatyVisible(false);
+    try {
+        let m = curMood;
+        let rounds = 0, stall = 0;
+        while (running && !paused && m !== null && m < CONFIG.moodThreshold && used < 10 && rounds < 4) {
+            // 轻抚自己宠物身体中部（不社交、零金币消耗）
+            let px = Math.round(W * 0.5), py = Math.round(H * 0.55);
+            swipe(px - 60, py, px + 60, py, 320);
+            rsleep(900, 1300);
+            used++;
+            incTodaySelfPetCount();
+            rounds++;
+            let nm = readMoodOnce();
+            _appendLog("抚摸自己宠物(" + used + "/10)后心情=" + nm);
+            if (nm !== null && m !== null && nm <= m) {
+                stall++;
+                if (stall >= 2) break;
+            } else {
+                stall = 0;
+            }
+            if (nm !== null) m = nm;
+        }
+        return m;
+    } finally {
+        setFloatyVisible(true);
+    }
 }
 
 // ===================== 悬浮控制条 =====================
@@ -2218,12 +2526,42 @@ function main() {
 
             ensureMainPage();
             let coins = readCoinsVerified();
-            _appendLog("校验金币=" + coins);
-            if (coins !== null && coins < CONFIG.coinThreshold) {
+            let fatiguedNow = isFatiguedToday();
+            _appendLog("校验金币=" + coins + (fatiguedNow ? " (今日已疲劳: 全力冲力量不浪费4h打工)" : " (非疲劳满收益期)"));
+            // 最优解：
+            // 1) 金币 < 硬底线(100) 必须打工；
+            // 2) 非疲劳 100% 满收益窗口且金币 < 储备目标(800)，先接一单高收益打工（+1360顶疲劳期10单！），给全天冲力量备足学费；
+            // 3) 疲劳期只要还付得起学费就死磕力量课（+30/h，约 88% 满速！）绝不浪费 4 小时去赚区区 136 币！
+            let needWorkForReserve = (!fatiguedNow && coins !== null && coins < CONFIG.coinReserveTarget);
+            if (coins !== null && (coins < CONFIG.coinThreshold || needWorkForReserve)) {
+                if (needWorkForReserve && coins >= CONFIG.coinThreshold) {
+                    _appendLog("趁非疲劳满收益窗口补充学费储备金 (" + coins + " < " + CONFIG.coinReserveTarget + ")");
+                }
                 let btn = getActivityButton();
                 if (btn) { clickNode(btn); rsleep(1800, 2400); }
                 if (startWork()) { rsleep(3500, 5000); continue; }
             } else {
+                // 上课前强制检查心情：小于 moodThreshold（默认 90）绝不上课！先免费自抚摸，再「附近走走」冒险补心情
+                let mood = readMoodOnce();
+                _appendLog("上课前心情检查=" + mood + " (要求>=" + CONFIG.moodThreshold + ")");
+                if (mood !== null && mood < CONFIG.moodThreshold) {
+                    setStatus("心情" + mood + "<" + CONFIG.moodThreshold + "，先补心情");
+                    let afterPet = boostMoodBySelfPet(mood);
+                    if (afterPet !== null && afterPet >= CONFIG.moodThreshold) {
+                        _appendLog("抚摸后心情已达标(" + afterPet + ")，继续上课");
+                    } else {
+                        _appendLog("心情仍低于 " + CONFIG.moodThreshold + "(" + afterPet + ")，禁止上课，改去「附近走走」冒险补心情");
+                        let btnAdv = getActivityButton();
+                        if (btnAdv) { clickNode(btnAdv); rsleep(1800, 2400); }
+                        if (startAdventure("附近走走")) {
+                            rsleep(3500, 5000);
+                            continue;
+                        }
+                        // 若冒险暂时未成功出发，短暂等待再检查，严禁在低心情下偷跑上课
+                        sleepSmart(180, "心情" + afterPet + "<" + CONFIG.moodThreshold + "，稍后再试");
+                        continue;
+                    }
+                }
                 let btn = getActivityButton();
                 if (btn) { clickNode(btn); rsleep(1800, 2400); }
                 if (startStudy(coins)) { rsleep(3500, 5000); continue; }
