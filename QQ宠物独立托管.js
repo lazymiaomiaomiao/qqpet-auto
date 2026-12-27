@@ -25,7 +25,7 @@
 
 // ===================== 用户可调配置 =====================
 const CONFIG = {
-    version: "2.4.0",
+    version: "2.4.1",
     subject: "力量",             // 主修科目："力量" | "智力" | "魅力"
     moodThreshold: 90,           // 上课前心情必须 >= 此值，不足则先抚摸/「附近走走」冒险补心情（绝不上低心情课）
     enableSelfPet: true,         // 心情不足时先免费抚摸自己宠物（每日上限 10 次，零社交）
@@ -1760,12 +1760,14 @@ function selectSubjectCard() {
 }
 
 function _isSchoolPanelV2(items) {
-    if (findOcr(items, "去学习") || findOcr(items, "未解锁") || findOcr(items, "已完成课时")) return true;
+    if (findOcr(items, "去学习") || findOcr(items, "进阶学习") || findOcr(items, "已结课") ||
+        findOcr(items, "未解锁") || findOcr(items, "已完成课时")) return true;
     return Boolean(findOcr(items, "智力") && findOcr(items, "力量") && findOcr(items, "魅力") && findOcr(items, "学分"));
 }
 
 function _isSchoolPanelOpen(items) {
-    if (desc("去上课").exists() || desc("去学习").exists() || descContains("金币不足").exists() || descContains("打工补充").exists()) {
+    if (desc("去上课").exists() || desc("去学习").exists() || desc("进阶学习").exists() ||
+        descContains("金币不足").exists() || descContains("打工补充").exists()) {
         return true;
     }
     return _isSchoolPanelV2(items);
@@ -1782,13 +1784,19 @@ function _readV2BottomInfo(items) {
         if (mm) durMin = parseInt(mm[1], 10);
     }
     let goHit = findOcr(bot, "去学习");
+    let advHit = findOcr(bot, "进阶学习") || findOcr(bot, "继续学习") || findOcr(bot, "重新学习");
     let studyingHit = findOcr(bot, "学习中");
+    let completed = Boolean(findOcr(bot, "已结课"));
+    let fatigued = Boolean(findOcr(bot, "疲劳"));
     let locked = Boolean(findOcr(bot, "未解锁") || findOcr(bot, "前置课程"));
     let coinShort = Boolean(findOcr(bot, "金币不足") || findOcr(bot, "打工补充"));
     let cost = 0;
     let mc = joined.match(/-(\d{2,4})/);
     if (mc) cost = parseInt(mc[1], 10);
-    return { durMin: durMin, goHit: goHit, studyingHit: studyingHit, locked: locked, coinShort: coinShort, cost: cost };
+    return {
+        durMin: durMin, goHit: goHit, advHit: advHit, studyingHit: studyingHit,
+        completed: completed, fatigued: fatigued, locked: locked, coinShort: coinShort, cost: cost
+    };
 }
 
 function _startStudyV2(items, initCoins) {
@@ -1857,8 +1865,9 @@ function _startStudyV2(items, initCoins) {
         }
     }
 
-    // 4) 逐个点击候选课程，跳过「未解锁 / 前置课程」，遇到可学习的立刻点「去学习」
+    // 4) 逐个点击候选课程：优先未结课的「去学习」；若本年级全部「已结课」，兜底选择「进阶学习」（不卡死！）
     let chosenBot = null;
+    let fallbackAdv = null;
     for (let i = 0; i < cardTargets.length; i++) {
         let ct = cardTargets[i];
         jitterTap(ct.x, ct.y);
@@ -1892,9 +1901,31 @@ function _startStudyV2(items, initCoins) {
             _appendLog("选中课程 [" + ct.tag + "] 时长=" + info.durMin + "分 学费≈" + info.cost);
             break;
         }
+        if (info.advHit && !fallbackAdv) {
+            fallbackAdv = {
+                durMin: info.durMin, goHit: info.advHit, completed: info.completed,
+                fatigued: info.fatigued, cost: info.cost, tag: ct.tag
+            };
+        }
+    }
+    if (!chosenBot && fallbackAdv) {
+        if (fallbackAdv.fatigued) {
+            markFatiguedToday();
+            // 如果距离 00:00 疲劳重置不到 2 小时，睡到 00:00:30 满收益再进阶，避免白烧 192 金币换 +4 力量
+            let now = new Date();
+            let secToMid = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 30).getTime() - now.getTime()) / 1000);
+            if (secToMid > 30 && secToMid <= 2 * 3600) {
+                _appendLog("本年级全部已结课且处于疲劳期（仅+4力量/亏192币），距 00:00 重置仅 " + formatDuration(secToMid) + "，直接熄屏等重置");
+                ensureMainPage();
+                sleepSmart(secToMid, "等00:00重置满收益");
+                return true;
+            }
+        }
+        chosenBot = fallbackAdv;
+        _appendLog("本年级课程已全部结课，启用「进阶学习」[" + fallbackAdv.tag + "] 时长=" + fallbackAdv.durMin + "分 学费≈" + fallbackAdv.cost);
     }
     if (!chosenBot || !chosenBot.goHit) {
-        setStatus("未找到可用的「去学习」课程");
+        setStatus("未找到可用的「去学习/进阶学习」课程");
         ensureMainPage();
         return false;
     }
