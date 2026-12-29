@@ -25,19 +25,21 @@
 
 // ===================== 用户可调配置 =====================
 const CONFIG = {
-    version: "2.4.1",
+    version: "2.5.0",
     subject: "力量",             // 主修科目："力量" | "智力" | "魅力"
     moodThreshold: 90,           // 上课前心情必须 >= 此值，不足则先抚摸/「附近走走」冒险补心情（绝不上低心情课）
     enableSelfPet: true,         // 心情不足时先免费抚摸自己宠物（每日上限 10 次，零社交）
     autoUseItems: true,          // 自动使用库存活动道具（高钙奶/酸奶/时间沙漏/+500金币）
     skipItemsWhenFatigued: true, // 疲劳期禁用 +500金币 与时间沙漏（避免浪费在 10% 收益阶段）
     useAttrBoostWhenFatigued: true, // 高钙奶/酸奶加固定 +1 力量，疲劳期也照用，全力拉满力量增速！
-    useAttrBoostOnStudy: true,   // 学习时自动用高钙奶/酸奶（+1属性）
-    maxAttrBoostPerClass: 5,     // 单节课最多消耗属性加成道具数量
-    useCoinBoostOnWork: true,    // 高收益非疲劳打工（>=45分钟）时自动用 +500金币 道具
-    maxCoinBoostPerWork: 1,      // 单次打工最多消耗 +500金币 道具数量
+    useAttrBoostOnStudy: true,   // 学习时自动用高钙奶/酸奶（第 1 杯必拿 A+ 评价，总上限=学习分钟数）
+    maxMilkPerClass: 1,          // 官方规则：每节喝 1 杯高钙奶即必拿 A+，分给多节课收益远高于单节喝完！
+    maxYogurtPerClass: 60,       // 酸奶支持连续追加（实际受课程分钟数上限自动限制）
+    useCoinBoostOnWork: true,    // 高收益非疲劳打工（>=45分钟）时自动用 +500金币 咖啡/奶茶
+    maxCoinBoostPerWork: 0,      // 0 = 按官方规则自动算 Math.floor(durMin / 10)（45m=4杯，240m=24杯！）
     useHourglass: true,          // 非疲劳高收益窗口自动用时间沙漏（-1分钟）加速，多塞满速课
-    maxHourglassPerActivity: 10, // 单次活动最多消耗沙漏数量（避免一次性烧光库存）
+    maxHourglassPerActivity: 30, // 单次活动最多消耗沙漏数量（且自动保留 >=2 分钟避免过度消耗）
+    autoPromoteWork: true,       // 官方规则：工分满额后不再累积，进入打工页发现 工分>=上限 自动尝试晋升
     preferJobCourse: true,       // v2 学园优先挑隐藏/进阶职业徽章课程（如力量型「武术家」+43）
     useFreeWorkRefresh: true,    // v2 职业小镇看到「今日可免费刷新一次」自动免费刷新（绝不花券或雇佣）
     coinThreshold: 100,          // 硬底线：任何时候金币 < 此值（连课都付不起）必打工
@@ -1481,7 +1483,7 @@ function scanFriendBags() {
     return bagsFound;
 }
 
-// ===================== 自动使用活动道具 & 疲劳检测（v2.4.0） =====================
+// ===================== 自动使用活动道具 & 疲劳检测（v2.5.0） =====================
 function markFatiguedToday() { STORE.put("fatigued_day_" + todayKey(), true); }
 function isFatiguedToday() {
     if (STORE.get("fatigued_day_" + todayKey(), false)) return true;
@@ -1495,31 +1497,44 @@ function _isFatiguedOnActiveScreen(items) {
 }
 
 function _readItemSlotCount(slotIdx) {
-    // 实测 v2 进行中界面 3 个道具槽位于 y: 0.73~0.83H，徽章数字在右下角
+    // 实测 v2 进行中界面 3 个道具槽右下角徽章位于 y: 0.77~0.82H，3x 放大提升小白字识别率
+    // 找不到任何数字时返回 null（与真实「0」区分，避免偶发 OCR 漏读误判道具已用光）
     let ranges = [
-        [0.25, 0.76, 0.39, 0.82], // 槽 1: -1分钟 时间沙漏
-        [0.42, 0.76, 0.56, 0.82], // 槽 2: +1属性 高钙奶 / +500金币
-        [0.59, 0.76, 0.73, 0.82], // 槽 3: +1属性 酸奶 / +500金币
+        [0.29, 0.77, 0.40, 0.82], // 槽 1: -1分钟 时间沙漏
+        [0.46, 0.77, 0.56, 0.82], // 槽 2: +1属性 高钙奶 / +500金币
+        [0.62, 0.77, 0.73, 0.82], // 槽 3: +1属性 酸奶 / +500金币
     ];
+    let slotXs = [0.320, 0.485, 0.650];
     let r = ranges[slotIdx];
     let img = grabScreen();
-    if (!img) return 0;
+    if (!img) return null;
     try {
-        let its = ocrRegion(img, r[0], r[1], r[2], r[3], 2);
+        let its = ocrRegion(img, r[0], r[1], r[2], r[3], 3);
         for (let i = 0; i < its.length; i++) {
             let m = its[i].text.match(/(\d{1,4})/);
             if (m) return parseInt(m[1], 10);
         }
-        return 0;
+        // 兜底：整条徽章带 2x 放大，按最近的槽位中心归属数字
+        let band = ocrRegion(img, 0.25, 0.76, 0.75, 0.825, 2);
+        let best = null, bestDist = W * 0.085;
+        let targetX = W * slotXs[slotIdx];
+        for (let j = 0; j < band.length; j++) {
+            let m2 = band[j].text.match(/^(\d{1,4})$/);
+            if (!m2) continue;
+            let dist = Math.abs(band[j].x - targetX);
+            if (dist < bestDist) { bestDist = dist; best = parseInt(m2[1], 10); }
+        }
+        return best;
     } finally {
         img.recycle();
     }
 }
 
 function _dismissBadItemPopup() {
-    // 若误弹出购买/广告/获取窗口，立刻关闭返回，绝不消费金币或看广告
-    let bad = findFirstDesc(["去获取", "购买", "看视频", "立即购买"], 200);
-    if (bad || textContains("观看视频").exists() || textContains("不足").exists()) {
+    // 严格只拦截真正的购买/广告/获取弹窗，避免页面背景文字（如「金币不足」）误触发 back() 退出活动页
+    let bad = findFirstDesc(["去获取", "购买", "看视频", "立即购买", "立即兑换"], 200);
+    if (bad || textContains("观看视频").exists() || textContains("是否购买").exists() ||
+        textContains("道具不足").exists()) {
         back();
         rsleep(600, 900);
         return true;
@@ -1533,8 +1548,9 @@ function _useItemSlot(slotIdx, label, maxUses) {
     let tapY = Math.round(H * 0.775);
     let used = 0;
     let stall = 0;
+    let glitch = 0;
     let cur = _readItemSlotCount(slotIdx);
-    if (cur <= 0) return 0;
+    if (cur === null || cur <= 0) return 0;
 
     while (running && !paused && used < maxUses && cur > 0) {
         jitterTap(tapX, tapY);
@@ -1550,8 +1566,30 @@ function _useItemSlot(slotIdx, label, maxUses) {
             rsleep(650, 950);
         }
         let next = _readItemSlotCount(slotIdx);
+        // 防 OCR 单帧漏读/跳变为 0 或骤降 >3（此前曾把 89→86 误记为 ×89 剩余 0）
+        if (next === null || (cur > 1 && next === 0) || (cur - next) > 3) {
+            rsleep(300, 450);
+            let next2 = _readItemSlotCount(slotIdx);
+            if (next2 !== null && (next2 > 0 || next === 0)) next = next2;
+        }
+        if (next === null) {
+            glitch++;
+            if (glitch >= 3) {
+                _appendLog("道具[" + label + "]连续 3 次未读到数量，停止本轮使用");
+                break;
+            }
+            continue;
+        }
+        glitch = 0;
         if (next < cur) {
-            used += (cur - next);
+            let delta = cur - next;
+            if (delta > 3) {
+                _appendLog("道具[" + label + "]读数骤降(" + cur + "→" + next + ")，疑似OCR波动，按实际 +1 计并停用核验");
+                used += 1;
+                cur = next;
+                break;
+            }
+            used += delta;
             cur = next;
             stall = 0;
         } else {
@@ -1580,36 +1618,79 @@ function useBoostItems(activityType, durMin) {
     if (fatigued) {
         _appendLog("检测到「疲劳」状态（学分/金币/工分仅剩 10%，力量仍约 88% 增速！）");
     }
+    // 尝试从进行中卡片读取真实剩余分钟数（用于限制时间沙漏和咖啡/奶茶上限）
+    let remSec = parseCountdownSeconds(items.filter(function (it) { return it.y >= H * 0.34 && it.y <= H * 0.58; }));
+    let effMin = durMin > 0 ? durMin : (remSec ? Math.ceil(remSec / 60) : 0);
 
     if (activityType === "study") {
-        // 1) 高钙奶/酸奶（固定 +1 力量）：无论是否疲劳都用，全力拉满力量增速！
+        // 官方规则：喝第 1 杯高钙奶/酸奶必拿 A+ 评价；总上限（含高钙奶）= 本次学习分钟数
         let allowAttr = !fatigued || CONFIG.useAttrBoostWhenFatigued || !CONFIG.skipItemsWhenFatigued;
-        if (allowAttr && CONFIG.useAttrBoostOnStudy && CONFIG.maxAttrBoostPerClass > 0) {
-            let left = CONFIG.maxAttrBoostPerClass;
-            let u2 = _useItemSlot(1, "高钙奶(+1属性)", left);
-            left -= u2;
-            if (left > 0) _useItemSlot(2, "酸奶(+1属性)", left);
+        if (allowAttr && CONFIG.useAttrBoostOnStudy) {
+            let milkCap = CONFIG.maxMilkPerClass > 0 ? CONFIG.maxMilkPerClass : 1;
+            let milkUsed = _useItemSlot(1, "高钙奶(+1属性/保A+)", milkCap);
+            let totalAllowed = effMin > 0 ? Math.max(0, effMin - milkUsed) : CONFIG.maxYogurtPerClass;
+            let yogCap = Math.min(CONFIG.maxYogurtPerClass, totalAllowed);
+            if (yogCap > 0) {
+                _useItemSlot(2, "酸奶(+1属性)", yogCap);
+            }
         }
-        // 2) 时间沙漏（-1分钟）：仅在「非疲劳」高收益窗口使用，多塞满速(+43/学分+50)课程！
-        if ((!fatigued || !CONFIG.skipItemsWhenFatigued) && CONFIG.useHourglass && CONFIG.maxHourglassPerActivity > 0 && (!durMin || durMin >= 20)) {
-            _useItemSlot(0, "时间沙漏(-1分钟)", CONFIG.maxHourglassPerActivity);
+        // 时间沙漏（-1分钟）：仅在「非疲劳」高收益窗口使用，自动保留 >=2 分钟不超用
+        if ((!fatigued || !CONFIG.skipItemsWhenFatigued) && CONFIG.useHourglass && CONFIG.maxHourglassPerActivity > 0 && effMin >= 20) {
+            let remMin = remSec ? Math.floor(remSec / 60) : effMin;
+            let hgCap = Math.max(0, Math.min(CONFIG.maxHourglassPerActivity, remMin - 2));
+            if (hgCap > 0) _useItemSlot(0, "时间沙漏(-1分钟)", hgCap);
         }
     } else if (activityType === "work") {
         if (fatigued && CONFIG.skipItemsWhenFatigued) {
             _appendLog("疲劳期打工收益仅 10%，已锁住 +500金币 与时间沙漏不浪费");
             return;
         }
-        // 打工优先：仅对 >= 45 分钟高价值非疲劳委托用 +500 金币道具
-        if (CONFIG.useCoinBoostOnWork && CONFIG.maxCoinBoostPerWork > 0 && (!durMin || durMin >= 45)) {
-            let left = CONFIG.maxCoinBoostPerWork;
-            let u2 = _useItemSlot(1, "咖啡(+500金币)", left);
-            left -= u2;
+        // 官方规则：咖啡/奶茶每 10 分钟可喝 1 杯（45m=4杯，240m=24杯），仅对 >=45 分钟非疲劳高价值委托使用
+        if (CONFIG.useCoinBoostOnWork && (!effMin || effMin >= 45)) {
+            let maxCups = CONFIG.maxCoinBoostPerWork > 0
+                ? CONFIG.maxCoinBoostPerWork
+                : (effMin >= 10 ? Math.floor(effMin / 10) : 1);
+            let u2 = _useItemSlot(1, "咖啡(+500金币)", maxCups);
+            let left = Math.max(0, maxCups - u2);
             if (left > 0) _useItemSlot(2, "奶茶(+500金币)", left);
         }
-        if (CONFIG.useHourglass && CONFIG.maxHourglassPerActivity > 0 && durMin >= 45) {
-            _useItemSlot(0, "时间沙漏(-1分钟)", Math.min(CONFIG.maxHourglassPerActivity, 10));
+        if (CONFIG.useHourglass && CONFIG.maxHourglassPerActivity > 0 && effMin >= 45) {
+            let remMinW = remSec ? Math.floor(remSec / 60) : effMin;
+            let hgCapW = Math.max(0, Math.min(CONFIG.maxHourglassPerActivity, remMinW - 2));
+            if (hgCapW > 0) _useItemSlot(0, "时间沙漏(-1分钟)", hgCapW);
         }
     }
+}
+
+// 官方规则：工分满额后不再累积，进入打工页检测到 工分 X/Y (X>=Y) 时自动尝试晋升
+function _tryAutoPromoteWork(items) {
+    if (!CONFIG.autoPromoteWork) return false;
+    let topItems = items.filter(function (it) { return it.y >= H * 0.12 && it.y <= H * 0.34; });
+    for (let i = 0; i < topItems.length; i++) {
+        let m = topItems[i].text.match(/工分\D{0,2}(\d+)\s*\/\s*(\d+)/);
+        if (!m) continue;
+        let cur = parseInt(m[1], 10), need = parseInt(m[2], 10);
+        if (need > 0 && cur >= need) {
+            _appendLog("检测到工分已满(" + cur + "/" + need + ")，尝试自动晋升以免浪费后续工分");
+            let pBtn = findOcr(topItems, "晋升") || findOcr(topItems, "升级") || findFirstDesc(["晋升", "立即晋升", "升级"], 400);
+            if (pBtn && pBtn.x !== undefined) {
+                jitterTap(pBtn.x, pBtn.y);
+            } else {
+                jitterTap(topItems[i].x, topItems[i].y);
+            }
+            rsleep(1400, 2000);
+            dismissCareerPopup();
+            let cBtn = findFirstDesc(["晋升", "立即晋升", "确定", "确认"], 1200);
+            if (cBtn && cBtn.bounds().width() > 40) {
+                clickNode(cBtn);
+                rsleep(1400, 2000);
+                _appendLog("已自动触发职业晋升");
+                dismissCareerPopup();
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // ===================== 学习/打工顺手鼓励宠物 =====================
@@ -2101,6 +2182,14 @@ function _startWorkV2(chosen) {
         let sImg = grabScreen();
         if (sImg) { try { items = ocrAll(sImg); } finally { sImg.recycle(); } }
     }
+
+    // 1.5) 工分满额检测（满额后不再累积，优先晋升）
+    try {
+        if (_tryAutoPromoteWork(items)) {
+            let pImg = grabScreen();
+            if (pImg) { try { items = ocrAll(pImg); } finally { pImg.recycle(); } }
+        }
+    } catch (e) {}
 
     // 2) 自动白嫖「今日可免费刷新一次」（严格校验含「免费」，严禁点刷新券「+」或「雇佣+」）
     if (CONFIG.useFreeWorkRefresh) {
