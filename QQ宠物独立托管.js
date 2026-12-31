@@ -25,7 +25,7 @@
 
 // ===================== 用户可调配置 =====================
 const CONFIG = {
-    version: "2.5.0",
+    version: "2.6.0",
     subject: "力量",             // 主修科目："力量" | "智力" | "魅力"
     moodThreshold: 90,           // 上课前心情必须 >= 此值，不足则先抚摸/「附近走走」冒险补心情（绝不上低心情课）
     enableSelfPet: true,         // 心情不足时先免费抚摸自己宠物（每日上限 10 次，零社交）
@@ -38,6 +38,7 @@ const CONFIG = {
     useCoinBoostOnWork: true,    // 高收益非疲劳打工（>=45分钟）时自动用 +500金币 咖啡/奶茶
     maxCoinBoostPerWork: 0,      // 0 = 按官方规则自动算 Math.floor(durMin / 10)（45m=4杯，240m=24杯！）
     useHourglass: true,          // 非疲劳高收益窗口自动用时间沙漏（-1分钟）加速，多塞满速课
+    useHourglassOnWork: false,   // 沙漏只留给非疲劳「力量课」，不再烧在打工上！
     maxHourglassPerActivity: 30, // 单次活动最多消耗沙漏数量（且自动保留 >=2 分钟避免过度消耗）
     autoPromoteWork: true,       // 官方规则：工分满额后不再累积，进入打工页发现 工分>=上限 自动尝试晋升
     preferJobCourse: true,       // v2 学园优先挑隐藏/进阶职业徽章课程（如力量型「武术家」+43）
@@ -91,6 +92,8 @@ let floatyWin = null;
 let ocrReady = false;
 let activeOcrMode = "auto";
 let cpuWakeLock = null;
+let lastSettledCoinGain = 0;
+let lastSettledCoinAt = 0;
 let activeAlarmPi = null;
 let activeAlarmReceiver = null;
 const MY_ENGINE_ID = (function () {
@@ -334,7 +337,7 @@ function logDailySummary() {
         let fc = computeBranchForecast();
         if (fc) {
             _appendLog("预测[" + fc.branch + "·" + fc.hiddenJob + "]: 当前 " + fc.attrName + " " +
-                fc.current + "(" + fc.grade + ") · 1天后≈" + fc.d1.val + "(" + fc.d1.grade +
+                fc.current + "(" + fc.grade + ", " + fc.source + "≈+" + fc.dailyRate + "/天) · 1天后≈" + fc.d1.val + "(" + fc.d1.grade +
                 ") · 7天后≈" + fc.d7.val + "(" + fc.d7.grade + ") · 30天后≈" + fc.d30.val + "(" + fc.d30.grade + ")");
         }
     } catch (e) {}
@@ -419,24 +422,85 @@ function getActiveBranchAttr() {
     });
     return best;
 }
+function _recordAttrSnapshot(name, val) {
+    try {
+        let key = "attr_hist_" + name;
+        let arr = STORE.get(key, []);
+        if (!Array.isArray(arr)) arr = [];
+        let now = Date.now();
+        // 至少间隔 5 分钟记一次，最多保留 14 天 / 200 条
+        if (arr.length && (now - arr[arr.length - 1].t) < 5 * 60 * 1000 && arr[arr.length - 1].v === Math.round(val)) {
+            return;
+        }
+        arr.push({ t: now, v: Math.round(val) });
+        let cutoff = now - 14 * 24 * 3600 * 1000;
+        arr = arr.filter(function (p) { return p && p.t >= cutoff && typeof p.v === "number"; });
+        if (arr.length > 200) arr = arr.slice(arr.length - 200);
+        STORE.put(key, arr);
+    } catch (e) {}
+}
+
+function _getBaselineDailyGain(gradeName) {
+    // 基于新版 v2 含疲劳与打工的实测日均增速（2026-12-30 中3实测 1834→2182 = +348/天）
+    if (!gradeName) return 350;
+    if (gradeName.indexOf("初") === 0) return 220;
+    if (gradeName.indexOf("中") === 0) return 350;
+    if (gradeName.indexOf("高") === 0) return 460;
+    return 560; // 进修学院
+}
+
+function _estimateDailyGain(attrName, gradeName) {
+    let base = _getBaselineDailyGain(gradeName);
+    try {
+        let arr = STORE.get("attr_hist_" + attrName, []);
+        if (Array.isArray(arr) && arr.length >= 2) {
+            let newest = arr[arr.length - 1];
+            // 优先选 >= 12 小时跨度的最早有效样本，消除白天/夜里单小时波动
+            let oldest = arr[0];
+            let spanH = (newest.t - oldest.t) / 3600000;
+            if (spanH >= 12 && newest.v >= oldest.v) {
+                let realRate = (newest.v - oldest.v) / (spanH / 24);
+                // 过滤异常值，跨度 >= 24h 完全以实测为准，12~24h 与基准平滑融合
+                if (realRate >= 80 && realRate <= 900) {
+                    let w = Math.min(1, spanH / 24);
+                    return { rate: Math.round(realRate * w + base * (1 - w)), source: "实测" };
+                }
+            }
+        }
+    } catch (e) {}
+    return { rate: base, source: "v2基准" };
+}
+
+function _predictGradeAfter(loc, addDays) {
+    // 实测含疲劳日均学分约 +260~320/天，按保守 280/天 估升年级（不再用旧版 16h×20m 虚高模拟）
+    let idx = loc.idx, rem = loc.cred + addDays * 280;
+    while (idx < SCHOOL_GRADES.length - 1 && rem >= SCHOOL_GRADES[idx][2]) {
+        rem -= SCHOOL_GRADES[idx][2];
+        idx++;
+    }
+    return SCHOOL_GRADES[idx][1];
+}
+
 function computeBranchForecast() {
     let attrName = getActiveBranchAttr();
     let meta = BRANCH_META[attrName] || BRANCH_META["力量"];
     let curVal = _getAttr(attrName);
     let loc = _locateGrade(_getTotalCredits());
-    // 24h 不限时模式按保守 16h/天有效上课估算（其余时间用于打工赚学费与护理）
-    let effHours = CONFIG.dailyStudyHours > 0 ? CONFIG.dailyStudyHours : 16;
-    let mult = 1.05; // 含鼓励/好心情保守加成系数
+    let gradeName = SCHOOL_GRADES[loc.idx][1];
+    let est = _estimateDailyGain(attrName, gradeName);
+    let r = est.rate;
+    // 7/30 天按升年级略有提速（温和系数 1.08 / 1.18，避免拍脑袋虚高）
     return {
         attrName: attrName,
         branch: meta.branch,
         hiddenJob: meta.hiddenJob,
         current: curVal,
-        grade: SCHOOL_GRADES[loc.idx][1],
-        effHours: effHours,
-        d1: _simulateAttr(loc.idx, loc.cred, curVal, effHours * 1, mult),
-        d7: _simulateAttr(loc.idx, loc.cred, curVal, effHours * 7, mult),
-        d30: _simulateAttr(loc.idx, loc.cred, curVal, effHours * 30, mult),
+        grade: gradeName,
+        dailyRate: r,
+        source: est.source,
+        d1: { val: Math.round(curVal + r * 1), grade: _predictGradeAfter(loc, 1) },
+        d7: { val: Math.round(curVal + r * 7 * 1.08), grade: _predictGradeAfter(loc, 7) },
+        d30: { val: Math.round(curVal + r * 30 * 1.18), grade: _predictGradeAfter(loc, 30) },
     };
 }
 function formatForecastShort() {
@@ -489,10 +553,16 @@ function parseAndRecordSettlement() {
     }
     if (gotCred > 0) _addCredits(gotCred);
     if (gotAttr && gotVal > 0) {
-        _setAttr(gotAttr, _getAttr(gotAttr) + gotVal);
+        let newTotal = _getAttr(gotAttr) + gotVal;
+        _setAttr(gotAttr, newTotal);
+        _recordAttrSnapshot(gotAttr, newTotal);
         _appendLog("成绩单实录: " + gotAttr + "+" + gotVal + (gotCred > 0 ? " 学分+" + gotCred : "") +
-            " → 累计 " + _getAttr(gotAttr));
+            " → 累计 " + newTotal);
     } else if (gotWork > 0 || gotCoin > 0) {
+        if (gotCoin > 0) {
+            lastSettledCoinGain = gotCoin;
+            lastSettledCoinAt = Date.now();
+        }
         _appendLog("打工结算实录: " + (gotCoin > 0 ? "金币+" + gotCoin + " " : "") + (gotWork > 0 ? "工分+" + gotWork : ""));
     }
 }
@@ -1654,7 +1724,7 @@ function useBoostItems(activityType, durMin) {
             let left = Math.max(0, maxCups - u2);
             if (left > 0) _useItemSlot(2, "奶茶(+500金币)", left);
         }
-        if (CONFIG.useHourglass && CONFIG.maxHourglassPerActivity > 0 && effMin >= 45) {
+        if (CONFIG.useHourglass && CONFIG.useHourglassOnWork && CONFIG.maxHourglassPerActivity > 0 && effMin >= 45) {
             let remMinW = remSec ? Math.floor(remSec / 60) : effMin;
             let hgCapW = Math.max(0, Math.min(CONFIG.maxHourglassPerActivity, remMinW - 2));
             if (hgCapW > 0) _useItemSlot(0, "时间沙漏(-1分钟)", hgCapW);
@@ -2646,14 +2716,33 @@ function main() {
 
             ensureMainPage();
             let coins = readCoinsVerified();
+            // 防结算后首页金币胶囊缓存延迟（实测刚结算 +2288 后 2 秒仍读到旧值 269，误触发再打 4h 工！）
+            if (lastSettledCoinGain >= 200 && (Date.now() - lastSettledCoinAt) < 45000) {
+                let freshCoin = coins;
+                if (freshCoin === null || freshCoin < lastSettledCoinGain) {
+                    rsleep(2600, 3400);
+                    let r2 = readCoinsVerified();
+                    if (r2 !== null && (freshCoin === null || r2 > freshCoin)) freshCoin = r2;
+                }
+                if (freshCoin !== null && freshCoin < lastSettledCoinGain) {
+                    let est = freshCoin + lastSettledCoinGain;
+                    _appendLog("检测到金币胶囊未刷新(读到 " + freshCoin + "，刚结算+" + lastSettledCoinGain + ")，按实有≈" + est + " 判定");
+                    coins = est;
+                }
+                lastSettledCoinGain = 0;
+            }
             let fatiguedNow = isFatiguedToday();
             _appendLog("校验金币=" + coins + (fatiguedNow ? " (今日已疲劳: 全力冲力量不浪费4h打工)" : " (非疲劳满收益期)"));
-            // 最优解：
-            // 1) 金币 < 硬底线(100) 必须打工；
-            // 2) 非疲劳 100% 满收益窗口且金币 < 储备目标(800)，先接一单高收益打工（+1360顶疲劳期10单！），给全天冲力量备足学费；
-            // 3) 疲劳期只要还付得起学费就死磕力量课（+30/h，约 88% 满速！）绝不浪费 4 小时去赚区区 136 币！
+            // 夜间防跨零点踩雷：若已疲劳且距 00:00 重置不到 4 小时，哪怕金币不够也不开 4h +136 币垃圾班（会吃掉 00:00 后黄金满收益窗口！）
+            let nowD = new Date();
+            let secToMid = Math.round((new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate() + 1, 0, 0, 30).getTime() - nowD.getTime()) / 1000);
             let needWorkForReserve = (!fatiguedNow && coins !== null && coins < CONFIG.coinReserveTarget);
             if (coins !== null && (coins < CONFIG.coinThreshold || needWorkForReserve)) {
+                if (fatiguedNow && coins < CONFIG.coinThreshold && secToMid > 30 && secToMid <= 4 * 3600) {
+                    _appendLog("已疲劳且金币不足(" + coins + ")，距 00:00 仅 " + formatDuration(secToMid) + "，直接熄屏等重置打满收益大单（+2288币 vs +136币）");
+                    sleepSmart(secToMid, "等00:00满收益打工");
+                    continue;
+                }
                 if (needWorkForReserve && coins >= CONFIG.coinThreshold) {
                     _appendLog("趁非疲劳满收益窗口补充学费储备金 (" + coins + " < " + CONFIG.coinReserveTarget + ")");
                 }
